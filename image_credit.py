@@ -3,18 +3,27 @@
 Bar height is a percentage of the image height and text size is a
 percentage of the bar, so the credit looks the same at any resolution.
 
-Run:  python image_credit.py [optional_image_path]
+Run:  python image_credit.py [optional_image_path_or_twitter_url]
 """
 
 import json
 import os
+import re
 import sys
+import threading
 import tkinter as tk
+import urllib.request
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
+DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
+TWEET_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.|mobile\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx|fixvx)\.com/"
+    r"(?:#!/)?([^/?#]+)/status(?:es)?/(\d+)(?:/photo/(\d+))?", re.IGNORECASE)
+HTTP_HEADERS = {"User-Agent": "image-credit/1.0"}
 FONT_DIRS = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")]
 USER_FONT_ROOT = os.environ.get("LOCALAPPDATA")
 if USER_FONT_ROOT:
@@ -85,6 +94,64 @@ def render(img, name, bar_pct, text_pct, font_name, align):
     return canvas
 
 
+def parse_tweet_url(text):
+    """Return (tweet_id, photo_index or None) for a Twitter/X status URL, else None."""
+    m = TWEET_URL_RE.search(text.strip())
+    if not m:
+        return None
+    return m.group(2), (int(m.group(3)) - 1 if m.group(3) else None)
+
+
+def _get_json(url):
+    req = urllib.request.Request(url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def fetch_tweet_info(tweet_id):
+    """Return (screen_name, [photo_urls]) using public tweet-embed APIs."""
+    errors = []
+    try:
+        t = _get_json(f"https://api.fxtwitter.com/status/{tweet_id}")["tweet"]
+        photos = [p["url"] for p in (t.get("media") or {}).get("photos", [])]
+        return t["author"]["screen_name"], photos
+    except Exception as e:
+        errors.append(f"fxtwitter: {e}")
+    try:
+        t = _get_json(f"https://api.vxtwitter.com/Twitter/status/{tweet_id}")
+        photos = [m["url"] for m in t.get("media_extended", []) if m.get("type") == "image"]
+        if not photos:
+            photos = [u for u in t.get("mediaURLs", []) if "/media/" in u]
+        return t["user_screen_name"], photos
+    except Exception as e:
+        errors.append(f"vxtwitter: {e}")
+    raise RuntimeError("Could not fetch tweet.\n" + "\n".join(errors))
+
+
+def download_tweet_image(url):
+    """Download the chosen photo from a tweet. Returns (local_path, handle, photo_count)."""
+    parsed = parse_tweet_url(url)
+    if not parsed:
+        raise ValueError("That doesn't look like a Twitter/X post URL.")
+    tweet_id, index = parsed
+    handle, photos = fetch_tweet_info(tweet_id)
+    if not photos:
+        raise RuntimeError(f"Post by @{handle} has no photos.")
+    if index is None or not 0 <= index < len(photos):
+        index = 0
+    photo_url = photos[index]
+    if "pbs.twimg.com/media/" in photo_url and "name=" not in photo_url:
+        photo_url += ("&" if "?" in photo_url else "?") + "name=orig"
+
+    ext = os.path.splitext(photo_url.split("?")[0])[1].lower() or ".jpg"
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    path = os.path.join(DOWNLOAD_DIR, f"{handle}_{tweet_id}_{index + 1}{ext}")
+    req = urllib.request.Request(photo_url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as r, open(path, "wb") as f:
+        f.write(r.read())
+    return path, handle, len(photos)
+
+
 def load_settings():
     s = dict(DEFAULTS)
     try:
@@ -145,6 +212,16 @@ class App:
         self.info = ttk.Label(top, text="No image loaded")
         self.info.pack(side="left", padx=10)
 
+        url_row = ttk.Frame(root, padding=(6, 0, 6, 6))
+        url_row.pack(fill="x")
+        ttk.Label(url_row, text="Twitter/X URL:").pack(side="left")
+        self.url_var = tk.StringVar()
+        url_entry = ttk.Entry(url_row, textvariable=self.url_var)
+        url_entry.pack(side="left", fill="x", expand=True, padx=6)
+        url_entry.bind("<Return>", lambda e: self.fetch_tweet())
+        self.fetch_btn = ttk.Button(url_row, text="Fetch", command=self.fetch_tweet)
+        self.fetch_btn.pack(side="left")
+
         self.preview = tk.Label(root, bg="#333333")
         self.preview.pack(fill="both", expand=True, padx=6)
         self.preview.bind("<Configure>", lambda e: self.schedule_preview())
@@ -180,7 +257,11 @@ class App:
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if initial_path:
-            self.load(initial_path)
+            if parse_tweet_url(initial_path):
+                self.url_var.set(initial_path)
+                self.fetch_tweet()
+            else:
+                self.load(initial_path)
 
     def current_settings(self):
         return {"name": self.name_var.get(), "bar_pct": self.bar_var.get(),
@@ -205,6 +286,37 @@ class App:
         self.image, self.image_path = img, path
         self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height})")
         self.schedule_preview()
+
+    def fetch_tweet(self):
+        url = self.url_var.get().strip()
+        if not url:
+            return
+        if not parse_tweet_url(url):
+            messagebox.showerror("Not a post URL", "Paste a link like https://x.com/artist/status/123…")
+            return
+        self.fetch_btn.config(state="disabled")
+        self.info.config(text="Downloading…")
+
+        def work():
+            try:
+                result = download_tweet_image(url)
+            except Exception as e:
+                result = e
+            self.root.after(0, lambda: self._fetch_done(result))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fetch_done(self, result):
+        self.fetch_btn.config(state="normal")
+        if isinstance(result, Exception):
+            self.info.config(text="Download failed")
+            messagebox.showerror("Could not download", str(result))
+            return
+        path, handle, count = result
+        self.name_var.set(f"X: @{handle}")
+        self.load(path)
+        if count > 1:
+            self.info.config(text=self.info.cget("text") + f"  [post has {count} photos; add /photo/N to the URL for others]")
 
     def compose(self):
         s = self.current_settings()
