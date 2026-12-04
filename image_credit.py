@@ -57,6 +57,10 @@ DEFAULTS = {"name": "", "bar_pct": 20, "text_pct": 60, "font": "Retro Gaming", "
 SAME_AS_IMAGE = "Same folder as image"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff")
 ANIMATED_EXTS = (".gif", ".webp", ".png")
+# Limits when turning a regular video into a GIF, to keep file size and memory sane.
+VIDEO_GIF_MAX_SECONDS = 30
+VIDEO_GIF_MAX_FPS = 15
+VIDEO_GIF_MAX_SIDE = 720  # px, longest side
 
 
 def load_font(font_name, size):
@@ -162,22 +166,25 @@ def _get_json(url):
         return json.load(r)
 
 
-def _fx_gif_item(m):
-    """fxtwitter GIF entry -> ("gif", mp4_url), or ("gif_file", url) if it gives a ready-made GIF."""
+def _fx_video_item(m):
+    """fxtwitter GIF/video entry -> (kind, url).
+
+    kind is "gif" or "video" with an MP4 URL, or "gif_file" if fxtwitter gave a ready-made GIF.
+    """
+    kind = m["type"]
     mp4s = [m.get("url", "")] + [f.get("url", "") for f in m.get("formats") or []]
     mp4s = [u for u in mp4s if ".mp4" in u.split("?")[0]]
     if mp4s:
-        return "gif", mp4s[0]
-    if (m.get("transcode_url") or "").split("?")[0].endswith(".gif"):
+        return kind, mp4s[0]
+    if kind == "gif" and (m.get("transcode_url") or "").split("?")[0].endswith(".gif"):
         return "gif_file", m["transcode_url"]
-    raise RuntimeError("fxtwitter returned a GIF without a video URL")
+    raise RuntimeError(f"fxtwitter returned a {kind} without an MP4 URL")
 
 
 def fetch_tweet_info(tweet_id):
     """Return (screen_name, [(kind, url)]) using public tweet-embed APIs.
 
-    kind is "photo" or "gif" (Twitter serves GIFs as silent MP4 videos).
-    Regular videos are skipped.
+    kind is "photo", "gif" (Twitter serves GIFs as silent MP4 videos) or "video".
     """
     errors = []
     try:
@@ -186,14 +193,14 @@ def fetch_tweet_info(tweet_id):
         for m in (t.get("media") or {}).get("all", []):
             if m.get("type") == "photo":
                 items.append(("photo", m["url"]))
-            elif m.get("type") == "gif":
-                items.append(_fx_gif_item(m))
+            elif m.get("type") in ("gif", "video"):
+                items.append(_fx_video_item(m))
         return t["author"]["screen_name"], items
     except Exception as e:
         errors.append(f"fxtwitter: {e}")
     try:
         t = _get_json(f"https://api.vxtwitter.com/Twitter/status/{tweet_id}")
-        kinds = {"image": "photo", "gif": "gif"}
+        kinds = {"image": "photo", "gif": "gif", "video": "video"}
         items = [(kinds[m["type"]], m["url"]) for m in t.get("media_extended", []) if m.get("type") in kinds]
         if not items:
             items = [("photo", u) for u in t.get("mediaURLs", []) if "/media/" in u]
@@ -211,16 +218,26 @@ def find_ffmpeg():
         return shutil.which("ffmpeg")
 
 
-def mp4_to_gif(src, dest):
-    """Convert a Twitter 'GIF' (MP4) to a real animated GIF using ffmpeg."""
+def mp4_to_gif(src, dest, limit=False):
+    """Convert an MP4 to an animated GIF using ffmpeg.
+
+    Twitter 'GIFs' are converted as-is. With limit=True (regular videos), the clip is
+    trimmed and scaled down to the VIDEO_GIF_* limits, and the audio is dropped.
+    """
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        raise RuntimeError("This post has a GIF, which Twitter stores as a video. Converting it "
-                           "needs ffmpeg: install it, or run  pip install imageio-ffmpeg")
+        raise RuntimeError("Converting Twitter GIFs and videos needs ffmpeg: install it, "
+                           "or run  pip install imageio-ffmpeg")
+    pre, trim = "", []
+    if limit:
+        side = VIDEO_GIF_MAX_SIDE
+        pre = (f"fps='min(source_fps,{VIDEO_GIF_MAX_FPS})',"
+               f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease:flags=lanczos,")
+        trim = ["-t", str(VIDEO_GIF_MAX_SECONDS)]
     # Build a palette from the clip itself so colours stay accurate.
-    vf = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5"
+    vf = pre + "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5"
     result = subprocess.run(
-        [ffmpeg, "-y", "-loglevel", "error", "-i", src, "-vf", vf, "-loop", "0", dest],
+        [ffmpeg, "-y", "-loglevel", "error", *trim, "-i", src, "-an", "-vf", vf, "-loop", "0", dest],
         capture_output=True, text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode != 0:
@@ -234,26 +251,28 @@ def _download(url, path):
 
 
 def download_tweet_image(url, download_dir=DOWNLOAD_DIR):
-    """Download the chosen photo/GIF from a tweet. Returns (local_path, handle, media_count)."""
+    """Download the chosen photo/GIF/video from a tweet. Returns (local_path, handle, media_count).
+
+    GIFs and videos are converted to animated GIF files."""
     parsed = parse_tweet_url(url)
     if not parsed:
         raise ValueError("That doesn't look like a Twitter/X post URL.")
     tweet_id, index = parsed
     handle, items = fetch_tweet_info(tweet_id)
     if not items:
-        raise RuntimeError(f"Post by @{handle} has no photos or GIFs.")
+        raise RuntimeError(f"Post by @{handle} has no photos, GIFs or videos.")
     if index is None or not 0 <= index < len(items):
         index = 0
     kind, media_url = items[index]
     os.makedirs(download_dir, exist_ok=True)
     stem = os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}")
 
-    if kind == "gif":
+    if kind in ("gif", "video"):
         path = stem + ".gif"
         tmp = stem + ".download.mp4"
         try:
             _download(media_url, tmp)
-            mp4_to_gif(tmp, path)
+            mp4_to_gif(tmp, path, limit=(kind == "video"))
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -334,8 +353,11 @@ class App:
         top = ttk.Frame(root, padding=6)
         top.pack(fill="x")
         ttk.Button(top, text="Open image…", command=self.open_image).pack(side="left")
-        ttk.Button(top, text="Save as…", command=self.save_image).pack(side="left", padx=6)
-        ttk.Button(top, text="Quick save", command=self.quick_save_image).pack(side="left")
+        save_as_btn = ttk.Button(top, text="Save as…", command=self.save_image)
+        save_as_btn.pack(side="left", padx=6)
+        quick_btn = ttk.Button(top, text="Quick save", command=self.quick_save_image)
+        quick_btn.pack(side="left")
+        self.save_buttons = (save_as_btn, quick_btn)
         self.info = ttk.Label(top, text="No image loaded")
         self.info.pack(side="left", padx=10)
 
@@ -528,7 +550,7 @@ class App:
         if quick_save:
             self.quick_save_image()
         if count > 1:
-            self.info.config(text=self.info.cget("text") + f"  [post has {count} photos/GIFs; add /photo/N to the URL for others]")
+            self.info.config(text=self.info.cget("text") + f"  [post has {count} photos/videos; add /photo/N to the URL for others]")
 
     def compose(self):
         s = self.current_settings()
@@ -579,14 +601,7 @@ class App:
     def _save_image_to_path(self, path):
         try:
             if self.animation and path.lower().endswith(ANIMATED_EXTS):
-                self.info.config(text="Saving animation…")
-                self.root.update_idletasks()
-                frames, durations, loop = self.animation
-                s = self.current_settings()
-                out = render_animation(frames, s["name"], s["bar_pct"], s["text_pct"], s["font"], s["align"])
-                save_animation(out, durations, loop, path)
-                save_settings(s)
-                self.info.config(text=f"Saved {os.path.basename(path)} ({len(out)} frames)")
+                self._save_animation_in_background(path)
                 return
             out = self.compose()
             if path.lower().endswith((".jpg", ".jpeg")):
@@ -598,6 +613,40 @@ class App:
             return
         save_settings(self.current_settings())
         self.info.config(text=f"Saved {os.path.basename(path)}")
+
+    def _save_animation_in_background(self, path):
+        """Long animations take seconds to render, so save them off the UI thread."""
+        frames, durations, loop = self.animation
+        s = self.current_settings()
+        buttons = self.save_buttons + self.fetch_buttons
+        for b in buttons:
+            b.config(state="disabled")
+        self.info.config(text=f"Saving animation ({len(frames)} frames)…")
+        box = []
+
+        def work():
+            try:
+                out = render_animation(frames, s["name"], s["bar_pct"], s["text_pct"], s["font"], s["align"])
+                save_animation(out, durations, loop, path)
+                box.append(None)
+            except Exception as e:
+                box.append(e)
+
+        def poll():
+            if not box:
+                self.root.after(100, poll)
+                return
+            for b in buttons:
+                b.config(state="normal")
+            if box[0] is not None:
+                self.info.config(text="Save failed")
+                messagebox.showerror("Could not save", str(box[0]))
+                return
+            save_settings(s)
+            self.info.config(text=f"Saved {os.path.basename(path)} ({len(frames)} frames)")
+
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(100, poll)
 
     def on_close(self):
         save_settings(self.current_settings())
