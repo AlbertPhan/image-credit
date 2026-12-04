@@ -9,20 +9,22 @@ Run:  python image_credit.py [optional_image_path_or_twitter_url]
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import tkinter as tk
 import urllib.request
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence, ImageTk
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
 TWEET_URL_RE = re.compile(
     r"(?:https?://)?(?:www\.|mobile\.)?(?:twitter|x|fxtwitter|vxtwitter|fixupx|fixvx)\.com/"
-    r"(?:#!/)?([^/?#]+)/status(?:es)?/(\d+)(?:/photo/(\d+))?", re.IGNORECASE)
+    r"(?:#!/)?([^/?#]+)/status(?:es)?/(\d+)(?:/(?:photo|video)/(\d+))?", re.IGNORECASE)
 HTTP_HEADERS = {"User-Agent": "image-credit/1.0"}
 FONT_DIRS = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")]
 USER_FONT_ROOT = os.environ.get("LOCALAPPDATA")
@@ -53,6 +55,8 @@ MIN_FONT_PX = 8
 DEFAULTS = {"name": "", "bar_pct": 20, "text_pct": 60, "font": "Retro Gaming", "align": "center",
             "download_dir": DOWNLOAD_DIR, "quick_save_dir": ""}
 SAME_AS_IMAGE = "Same folder as image"
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff")
+ANIMATED_EXTS = (".gif", ".webp", ".png")
 
 
 def load_font(font_name, size):
@@ -109,6 +113,41 @@ def render(img, name, bar_pct, text_pct, font_name, align):
     return canvas
 
 
+def read_animation(img):
+    """For an animated image return (frames, durations_ms, loop); otherwise None."""
+    if not getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) < 2:
+        return None
+    frames, durations = [], []
+    for frame in ImageSequence.Iterator(img):
+        durations.append(frame.info.get("duration", img.info.get("duration", 100)) or 100)
+        frames.append(frame.convert("RGBA"))
+    return frames, durations, img.info.get("loop", 0)
+
+
+def render_animation(frames, name, bar_pct, text_pct, font_name, align):
+    """Add the credit bar to every frame. The text is drawn once and reused."""
+    h = frames[0].height
+    first = render(frames[0], name, bar_pct, text_pct, font_name, align)
+    bar = first.crop((0, h, first.width, first.height))
+    out = []
+    for f in frames:
+        canvas = render(f, "", bar_pct, text_pct, font_name, align)
+        canvas.paste(bar, (0, h))
+        out.append(canvas)
+    return out
+
+
+def save_animation(frames, durations, loop, path):
+    """Save frames as an animated GIF, WebP or PNG (APNG), chosen by file extension."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".gif":
+        frames = [f.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT,
+                                            dither=Image.Dither.FLOYDSTEINBERG) for f in frames]
+    extra = {"disposal": 1} if ext == ".gif" else {}
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations,
+                   loop=loop, **extra)
+
+
 def parse_tweet_url(text):
     """Return (tweet_id, photo_index or None) for a Twitter/X status URL, else None."""
     m = TWEET_URL_RE.search(text.strip())
@@ -123,48 +162,113 @@ def _get_json(url):
         return json.load(r)
 
 
+def _fx_gif_item(m):
+    """fxtwitter GIF entry -> ("gif", mp4_url), or ("gif_file", url) if it gives a ready-made GIF."""
+    mp4s = [m.get("url", "")] + [f.get("url", "") for f in m.get("formats") or []]
+    mp4s = [u for u in mp4s if ".mp4" in u.split("?")[0]]
+    if mp4s:
+        return "gif", mp4s[0]
+    if (m.get("transcode_url") or "").split("?")[0].endswith(".gif"):
+        return "gif_file", m["transcode_url"]
+    raise RuntimeError("fxtwitter returned a GIF without a video URL")
+
+
 def fetch_tweet_info(tweet_id):
-    """Return (screen_name, [photo_urls]) using public tweet-embed APIs."""
+    """Return (screen_name, [(kind, url)]) using public tweet-embed APIs.
+
+    kind is "photo" or "gif" (Twitter serves GIFs as silent MP4 videos).
+    Regular videos are skipped.
+    """
     errors = []
     try:
         t = _get_json(f"https://api.fxtwitter.com/status/{tweet_id}")["tweet"]
-        photos = [p["url"] for p in (t.get("media") or {}).get("photos", [])]
-        return t["author"]["screen_name"], photos
+        items = []
+        for m in (t.get("media") or {}).get("all", []):
+            if m.get("type") == "photo":
+                items.append(("photo", m["url"]))
+            elif m.get("type") == "gif":
+                items.append(_fx_gif_item(m))
+        return t["author"]["screen_name"], items
     except Exception as e:
         errors.append(f"fxtwitter: {e}")
     try:
         t = _get_json(f"https://api.vxtwitter.com/Twitter/status/{tweet_id}")
-        photos = [m["url"] for m in t.get("media_extended", []) if m.get("type") == "image"]
-        if not photos:
-            photos = [u for u in t.get("mediaURLs", []) if "/media/" in u]
-        return t["user_screen_name"], photos
+        kinds = {"image": "photo", "gif": "gif"}
+        items = [(kinds[m["type"]], m["url"]) for m in t.get("media_extended", []) if m.get("type") in kinds]
+        if not items:
+            items = [("photo", u) for u in t.get("mediaURLs", []) if "/media/" in u]
+        return t["user_screen_name"], items
     except Exception as e:
         errors.append(f"vxtwitter: {e}")
     raise RuntimeError("Could not fetch tweet.\n" + "\n".join(errors))
 
 
+def find_ffmpeg():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg")
+
+
+def mp4_to_gif(src, dest):
+    """Convert a Twitter 'GIF' (MP4) to a real animated GIF using ffmpeg."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("This post has a GIF, which Twitter stores as a video. Converting it "
+                           "needs ffmpeg: install it, or run  pip install imageio-ffmpeg")
+    # Build a palette from the clip itself so colours stay accurate.
+    vf = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5"
+    result = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-i", src, "-vf", vf, "-loop", "0", dest],
+        capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0:
+        raise RuntimeError("ffmpeg could not convert the GIF:\n" + result.stderr.strip()[-500:])
+
+
+def _download(url, path):
+    req = urllib.request.Request(url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+        shutil.copyfileobj(r, f)
+
+
 def download_tweet_image(url, download_dir=DOWNLOAD_DIR):
-    """Download the chosen photo from a tweet. Returns (local_path, handle, photo_count)."""
+    """Download the chosen photo/GIF from a tweet. Returns (local_path, handle, media_count)."""
     parsed = parse_tweet_url(url)
     if not parsed:
         raise ValueError("That doesn't look like a Twitter/X post URL.")
     tweet_id, index = parsed
-    handle, photos = fetch_tweet_info(tweet_id)
-    if not photos:
-        raise RuntimeError(f"Post by @{handle} has no photos.")
-    if index is None or not 0 <= index < len(photos):
+    handle, items = fetch_tweet_info(tweet_id)
+    if not items:
+        raise RuntimeError(f"Post by @{handle} has no photos or GIFs.")
+    if index is None or not 0 <= index < len(items):
         index = 0
-    photo_url = photos[index]
-    if "pbs.twimg.com/media/" in photo_url and "name=" not in photo_url:
-        photo_url += ("&" if "?" in photo_url else "?") + "name=orig"
-
-    ext = os.path.splitext(photo_url.split("?")[0])[1].lower() or ".jpg"
+    kind, media_url = items[index]
     os.makedirs(download_dir, exist_ok=True)
-    path = os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}{ext}")
-    req = urllib.request.Request(photo_url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=30) as r, open(path, "wb") as f:
-        f.write(r.read())
-    return path, handle, len(photos)
+    stem = os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}")
+
+    if kind == "gif":
+        path = stem + ".gif"
+        tmp = stem + ".download.mp4"
+        try:
+            _download(media_url, tmp)
+            mp4_to_gif(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        return path, handle, len(items)
+    if kind == "gif_file":
+        path = stem + ".gif"
+        _download(media_url, path)
+        return path, handle, len(items)
+
+    if "pbs.twimg.com/media/" in media_url and "name=" not in media_url:
+        media_url += ("&" if "?" in media_url else "?") + "name=orig"
+    ext = os.path.splitext(media_url.split("?")[0])[1].lower() or ".jpg"
+    path = stem + ext
+    _download(media_url, path)
+    return path, handle, len(items)
 
 
 def load_settings():
@@ -193,7 +297,7 @@ def quick_save_path(image_path, out_dir=""):
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
         base = os.path.join(out_dir, os.path.basename(base))
-    if ext.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"):
+    if ext.lower() not in IMAGE_EXTS:
         ext = ".jpg"
 
     path = base + "_credit" + ext.lower()
@@ -209,6 +313,7 @@ class App:
         self.root = root
         self.image = None
         self.image_path = None
+        self.animation = None  # (frames, durations, loop) for animated GIF/WebP/PNG
         self._preview_job = None
         self._photo = None
 
@@ -334,20 +439,25 @@ class App:
     def open_image(self):
         path = filedialog.askopenfilename(
             title="Open image",
-            filetypes=[("Images", "*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff"), ("All files", "*.*")])
+            filetypes=[("Images", " ".join("*" + e for e in IMAGE_EXTS)), ("All files", "*.*")])
         if path:
             self.load(path)
 
     def load(self, path):
         try:
             img = Image.open(path)
-            img = ImageOps.exif_transpose(img)
-            img.load()
+            animation = read_animation(img)
+            if animation:
+                img = animation[0][0]
+            else:
+                img = ImageOps.exif_transpose(img)
+                img.load()
         except Exception as e:
             messagebox.showerror("Could not open image", str(e))
             return
-        self.image, self.image_path = img, path
-        self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height})")
+        self.image, self.image_path, self.animation = img, path, animation
+        frames = f", {len(animation[0])} frames" if animation else ""
+        self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height}{frames})")
         self.schedule_preview()
 
     def paste_url(self):
@@ -393,7 +503,7 @@ class App:
         self.name_var.set(f"X: @{handle}")
         self.load(path)
         if count > 1:
-            self.info.config(text=self.info.cget("text") + f"  [post has {count} photos; add /photo/N to the URL for others]")
+            self.info.config(text=self.info.cget("text") + f"  [post has {count} photos/GIFs; add /photo/N to the URL for others]")
 
     def compose(self):
         s = self.current_settings()
@@ -420,11 +530,12 @@ class App:
             messagebox.showinfo("Nothing to save", "Open an image first.")
             return
         base, ext = os.path.splitext(self.image_path)
-        ext = ext.lower() if ext.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff") else ".jpg"
+        ext = ext.lower() if ext.lower() in IMAGE_EXTS else ".jpg"
         path = filedialog.asksaveasfilename(
             title="Save image", initialdir=os.path.dirname(self.image_path),
             initialfile=os.path.basename(base) + "_credit" + ext, defaultextension=ext,
-            filetypes=[("JPEG", "*.jpg *.jpeg"), ("PNG", "*.png"), ("WebP", "*.webp"), ("All files", "*.*")])
+            filetypes=[("JPEG", "*.jpg *.jpeg"), ("PNG", "*.png"), ("WebP", "*.webp"), ("GIF", "*.gif"),
+                       ("All files", "*.*")])
         if not path:
             return
         self._save_image_to_path(path)
@@ -442,6 +553,16 @@ class App:
 
     def _save_image_to_path(self, path):
         try:
+            if self.animation and path.lower().endswith(ANIMATED_EXTS):
+                self.info.config(text="Saving animation…")
+                self.root.update_idletasks()
+                frames, durations, loop = self.animation
+                s = self.current_settings()
+                out = render_animation(frames, s["name"], s["bar_pct"], s["text_pct"], s["font"], s["align"])
+                save_animation(out, durations, loop, path)
+                save_settings(s)
+                self.info.config(text=f"Saved {os.path.basename(path)} ({len(out)} frames)")
+                return
             out = self.compose()
             if path.lower().endswith((".jpg", ".jpeg")):
                 out.save(path, quality=95, subsampling=0)

@@ -16,6 +16,10 @@ The bar height is a percentage of the image height, and the text size is a perce
 
 To credit art from Twitter/X, paste the post URL into **Twitter/X URL** and press **Fetch** (or Enter). The app downloads the full-size photo to the folder shown under **Download to** (by default a `downloads/` folder beside the app; click **Change folder…** to choose another) and sets the artist name to `X: @handle`. If a post has several photos, add `/photo/2` (and so on) to the URL to pick one. Posts are fetched through the public fxtwitter API, with vxtwitter as a fallback, so you do not need a Twitter login.
 
+GIFs work too. Twitter stores GIFs as short videos, so the app converts them back to real animated GIFs with ffmpeg. That needs either `pip install imageio-ffmpeg` (listed in `requirements.txt`) or `ffmpeg` on your PATH.
+
+You can also open animated GIF, WebP or PNG files directly. The preview shows the first frame. Saving as `.gif`, `.webp` or `.png` adds the credit bar to every frame and keeps the timing; saving as `.jpg` keeps only the first frame.
+
 Adjust the name, bar height, text size, font and alignment, and check the live preview. Click **Save as…** to choose an output path, or **Quick save** to save with `_credit` appended to the filename. By default Quick save puts the file beside the source image. Use **Quick save to → Change folder…** to send credited images to a separate folder, or **Same as image** to switch back. If that filename already exists, Quick save adds a number rather than overwriting it. The original image is not changed. Your last settings are saved to `settings.json`.
 
 The app checks both system-wide and current-user Windows font folders for fonts listed in `CANDIDATE_FONTS` in `image_credit.py`.
