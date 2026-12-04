@@ -50,7 +50,9 @@ for name, filename in CANDIDATE_FONTS.items():
 
 MIN_BAR_PX = 30      # bar never smaller than this, so tiny images stay legible
 MIN_FONT_PX = 8
-DEFAULTS = {"name": "", "bar_pct": 20, "text_pct": 60, "font": "Retro Gaming", "align": "center"}
+DEFAULTS = {"name": "", "bar_pct": 20, "text_pct": 60, "font": "Retro Gaming", "align": "center",
+            "download_dir": DOWNLOAD_DIR, "quick_save_dir": ""}
+SAME_AS_IMAGE = "Same folder as image"
 
 
 def load_font(font_name, size):
@@ -128,7 +130,7 @@ def fetch_tweet_info(tweet_id):
     raise RuntimeError("Could not fetch tweet.\n" + "\n".join(errors))
 
 
-def download_tweet_image(url):
+def download_tweet_image(url, download_dir=DOWNLOAD_DIR):
     """Download the chosen photo from a tweet. Returns (local_path, handle, photo_count)."""
     parsed = parse_tweet_url(url)
     if not parsed:
@@ -144,8 +146,8 @@ def download_tweet_image(url):
         photo_url += ("&" if "?" in photo_url else "?") + "name=orig"
 
     ext = os.path.splitext(photo_url.split("?")[0])[1].lower() or ".jpg"
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    path = os.path.join(DOWNLOAD_DIR, f"{handle}_{tweet_id}_{index + 1}{ext}")
+    os.makedirs(download_dir, exist_ok=True)
+    path = os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}{ext}")
     req = urllib.request.Request(photo_url, headers=HTTP_HEADERS)
     with urllib.request.urlopen(req, timeout=30) as r, open(path, "wb") as f:
         f.write(r.read())
@@ -172,8 +174,12 @@ def save_settings(s):
         pass
 
 
-def quick_save_path(image_path):
+def quick_save_path(image_path, out_dir=""):
+    """Path for a quick save: '<name>_credit.<ext>' in out_dir (or beside the image)."""
     base, ext = os.path.splitext(image_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        base = os.path.join(out_dir, os.path.basename(base))
     if ext.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"):
         ext = ".jpg"
 
@@ -203,6 +209,9 @@ class App:
         self.text_var = tk.IntVar(value=s["text_pct"])
         self.font_var = tk.StringVar(value=s["font"])
         self.align_var = tk.StringVar(value=s["align"])
+        self.download_dir_var = tk.StringVar(value=s["download_dir"] or DOWNLOAD_DIR)
+        self.quick_save_dir = s["quick_save_dir"]
+        self.quick_save_label = tk.StringVar(value=self.quick_save_dir or SAME_AS_IMAGE)
 
         top = ttk.Frame(root, padding=6)
         top.pack(fill="x")
@@ -221,6 +230,22 @@ class App:
         url_entry.bind("<Return>", lambda e: self.fetch_tweet())
         self.fetch_btn = ttk.Button(url_row, text="Fetch", command=self.fetch_tweet)
         self.fetch_btn.pack(side="left")
+
+        dir_row = ttk.Frame(root, padding=(6, 0, 6, 6))
+        dir_row.pack(fill="x")
+        ttk.Label(dir_row, text="Download to:").pack(side="left")
+        ttk.Label(dir_row, textvariable=self.download_dir_var, foreground="#555555").pack(
+            side="left", fill="x", expand=True, padx=6)
+        ttk.Button(dir_row, text="Change folder…", command=self.choose_download_dir).pack(side="left")
+
+        qs_row = ttk.Frame(root, padding=(6, 0, 6, 6))
+        qs_row.pack(fill="x")
+        ttk.Label(qs_row, text="Quick save to:").pack(side="left")
+        ttk.Label(qs_row, textvariable=self.quick_save_label, foreground="#555555").pack(
+            side="left", fill="x", expand=True, padx=6)
+        ttk.Button(qs_row, text="Change folder…", command=self.choose_quick_save_dir).pack(side="left")
+        ttk.Button(qs_row, text="Same as image", command=lambda: self.set_quick_save_dir("")).pack(
+            side="left", padx=(6, 0))
 
         self.preview = tk.Label(root, bg="#333333")
         self.preview.pack(fill="both", expand=True, padx=6)
@@ -266,7 +291,31 @@ class App:
     def current_settings(self):
         return {"name": self.name_var.get(), "bar_pct": self.bar_var.get(),
                 "text_pct": self.text_var.get(), "font": self.font_var.get(),
-                "align": self.align_var.get()}
+                "align": self.align_var.get(), "download_dir": self.download_dir_var.get(),
+                "quick_save_dir": self.quick_save_dir}
+
+    def _ask_dir(self, title, current):
+        path = filedialog.askdirectory(
+            title=title, mustexist=False,
+            initialdir=current if current and os.path.isdir(current) else os.path.expanduser("~"))
+        return os.path.normpath(path) if path else None
+
+    def choose_download_dir(self):
+        path = self._ask_dir("Choose download folder", self.download_dir_var.get())
+        if path:
+            self.download_dir_var.set(path)
+            save_settings(self.current_settings())
+
+    def choose_quick_save_dir(self):
+        current = self.quick_save_dir or (os.path.dirname(self.image_path) if self.image_path else "")
+        path = self._ask_dir("Choose quick save folder", current)
+        if path:
+            self.set_quick_save_dir(path)
+
+    def set_quick_save_dir(self, path):
+        self.quick_save_dir = path
+        self.quick_save_label.set(path or SAME_AS_IMAGE)
+        save_settings(self.current_settings())
 
     def open_image(self):
         path = filedialog.askopenfilename(
@@ -296,10 +345,11 @@ class App:
             return
         self.fetch_btn.config(state="disabled")
         self.info.config(text="Downloading…")
+        download_dir = self.download_dir_var.get()
 
         def work():
             try:
-                result = download_tweet_image(url)
+                result = download_tweet_image(url, download_dir)
             except Exception as e:
                 result = e
             self.root.after(0, lambda: self._fetch_done(result))
@@ -356,7 +406,12 @@ class App:
         if self.image is None:
             messagebox.showinfo("Nothing to save", "Open an image first.")
             return
-        self._save_image_to_path(quick_save_path(self.image_path))
+        try:
+            path = quick_save_path(self.image_path, self.quick_save_dir)
+        except OSError as e:
+            messagebox.showerror("Could not save", f"Quick save folder is not usable:\n{e}")
+            return
+        self._save_image_to_path(path)
 
     def _save_image_to_path(self, path):
         try:
