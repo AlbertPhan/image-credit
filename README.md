@@ -14,7 +14,7 @@ The bar height is a percentage of the image height, and the text size is a perce
     python image_credit.py photo.jpg  # open an image straight away
     python image_credit.py https://x.com/artist/status/123  # fetch from a post
 
-To credit art from Twitter/X, paste the post URL into **Twitter/X URL** and press **Fetch** (or Enter). The app downloads the full-size photo to the folder shown under **Download to** (by default a `downloads/` folder beside the app; click **Change folder…** to choose another) and sets the artist name to `X: @handle`. If a post has several photos, add `/photo/2` (and so on) to the URL to pick one. Posts are fetched through the public fxtwitter API, with vxtwitter as a fallback, so you do not need a Twitter login.
+To credit art from Twitter/X, click **Paste** to paste the post link from your clipboard and download it, or **Paste & quick save** to also quick-save the credited image in one click. You can also type or paste the link into **Twitter/X URL** and press **Fetch** (or Enter). The app downloads the full-size photo to the folder shown under **Download to** (by default a `downloads/` folder beside the app; click **Change folder…** to choose another) and sets the artist name to `X: @handle`. If a post has several photos, add `/photo/2` (and so on) to the URL to pick one. Posts are fetched through the public fxtwitter API, with vxtwitter as a fallback, so you do not need a Twitter login.
 
 GIFs work too. Twitter stores GIFs as short videos, so the app converts them back to real animated GIFs with ffmpeg. That needs either `pip install imageio-ffmpeg` (listed in `requirements.txt`) or `ffmpeg` on your PATH.
 

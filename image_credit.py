@@ -346,9 +346,14 @@ class App:
         url_entry = ttk.Entry(url_row, textvariable=self.url_var)
         url_entry.pack(side="left", fill="x", expand=True, padx=6)
         url_entry.bind("<Return>", lambda e: self.fetch_tweet())
-        ttk.Button(url_row, text="Paste", command=self.paste_url).pack(side="left", padx=(0, 6))
+        paste_btn = ttk.Button(url_row, text="Paste", command=self.paste_url)
+        paste_btn.pack(side="left", padx=(0, 6))
+        paste_save_btn = ttk.Button(url_row, text="Paste & quick save",
+                                    command=lambda: self.paste_url(quick_save=True))
+        paste_save_btn.pack(side="left", padx=(0, 6))
         self.fetch_btn = ttk.Button(url_row, text="Fetch", command=self.fetch_tweet)
         self.fetch_btn.pack(side="left")
+        self.fetch_buttons = (paste_btn, paste_save_btn, self.fetch_btn)
 
         dir_row = ttk.Frame(root, padding=(6, 0, 6, 6))
         dir_row.pack(fill="x")
@@ -454,14 +459,17 @@ class App:
                 img.load()
         except Exception as e:
             messagebox.showerror("Could not open image", str(e))
-            return
+            return False
         self.image, self.image_path, self.animation = img, path, animation
         frames = f", {len(animation[0])} frames" if animation else ""
         self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height}{frames})")
         self.schedule_preview()
+        return True
 
-    def paste_url(self):
-        """Replace the URL box with the clipboard text, and fetch it if it's a post link."""
+    def paste_url(self, quick_save=False):
+        """Replace the URL box with the clipboard text, and fetch it if it's a post link.
+
+        With quick_save, the downloaded image is quick-saved as soon as it loads."""
         try:
             text = self.root.clipboard_get()
         except tk.TclError:
@@ -469,39 +477,56 @@ class App:
             return
         self.url_var.set(text.strip())
         if parse_tweet_url(self.url_var.get()):
-            self.fetch_tweet()
+            self.fetch_tweet(quick_save=quick_save)
         else:
             self.info.config(text="Clipboard doesn't contain a Twitter/X post link")
 
-    def fetch_tweet(self):
+    def fetch_tweet(self, quick_save=False):
         url = self.url_var.get().strip()
         if not url:
             return
         if not parse_tweet_url(url):
             messagebox.showerror("Not a post URL", "Paste a link like https://x.com/artist/status/123…")
             return
-        self.fetch_btn.config(state="disabled")
+        if str(self.fetch_btn["state"]) == "disabled":
+            return  # a download is already running
+        for b in self.fetch_buttons:
+            b.config(state="disabled")
         self.info.config(text="Downloading…")
         download_dir = self.download_dir_var.get()
 
+        box = []
+
         def work():
             try:
-                result = download_tweet_image(url, download_dir)
+                box.append(download_tweet_image(url, download_dir))
             except Exception as e:
-                result = e
-            self.root.after(0, lambda: self._fetch_done(result))
+                box.append(e)
+
+        # Tk isn't thread-safe, so the worker only stores its result and the
+        # UI thread polls for it.
+        def poll():
+            if box:
+                self._fetch_done(box[0], quick_save)
+            else:
+                self.root.after(100, poll)
 
         threading.Thread(target=work, daemon=True).start()
+        self.root.after(100, poll)
 
-    def _fetch_done(self, result):
-        self.fetch_btn.config(state="normal")
+    def _fetch_done(self, result, quick_save=False):
+        for b in self.fetch_buttons:
+            b.config(state="normal")
         if isinstance(result, Exception):
             self.info.config(text="Download failed")
             messagebox.showerror("Could not download", str(result))
             return
         path, handle, count = result
         self.name_var.set(f"X: @{handle}")
-        self.load(path)
+        if not self.load(path):
+            return
+        if quick_save:
+            self.quick_save_image()
         if count > 1:
             self.info.config(text=self.info.cget("text") + f"  [post has {count} photos/GIFs; add /photo/N to the URL for others]")
 
