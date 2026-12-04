@@ -62,6 +62,18 @@ def load_font(font_name, size):
     return ImageFont.load_default(size)
 
 
+def max_fitting_size(font_name, text, avail):
+    """Largest font size (>= MIN_FONT_PX) whose text width fits within avail pixels."""
+    ref = 100
+    size = max(MIN_FONT_PX, int(ref * avail / max(1, load_font(font_name, ref).getlength(text))))
+    # Width isn't perfectly linear in size (hinting), so correct the estimate.
+    while load_font(font_name, size + 1).getlength(text) <= avail:
+        size += 1
+    while size > MIN_FONT_PX and load_font(font_name, size).getlength(text) > avail:
+        size -= 1
+    return size
+
+
 def render(img, name, bar_pct, text_pct, font_name, align):
     """Return a new image: the original with a black credit bar added below."""
     w, h = img.size
@@ -79,11 +91,12 @@ def render(img, name, bar_pct, text_pct, font_name, align):
 
     margin = max(4, round(w * 0.03))
     size = max(MIN_FONT_PX, round(bar_h * text_pct / 100))
+    avail = w - 2 * margin
+    if load_font(font_name, size).getlength(name) > avail:
+        # Too wide: cap at the largest size that fits. That cap doesn't depend on
+        # the requested size, so a bigger slider value never gives smaller text.
+        size = min(size, max_fitting_size(font_name, name, avail))
     font = load_font(font_name, size)
-    # Shrink until the name fits across the image width.
-    while font.getlength(name) > w - 2 * margin and size > MIN_FONT_PX:
-        size = max(MIN_FONT_PX, int(size * 0.9))
-        font = load_font(font_name, size)
 
     y = h + bar_h / 2
     if align == "left":
@@ -228,6 +241,7 @@ class App:
         url_entry = ttk.Entry(url_row, textvariable=self.url_var)
         url_entry.pack(side="left", fill="x", expand=True, padx=6)
         url_entry.bind("<Return>", lambda e: self.fetch_tweet())
+        ttk.Button(url_row, text="Paste", command=self.paste_url).pack(side="left", padx=(0, 6))
         self.fetch_btn = ttk.Button(url_row, text="Fetch", command=self.fetch_tweet)
         self.fetch_btn.pack(side="left")
 
@@ -335,6 +349,19 @@ class App:
         self.image, self.image_path = img, path
         self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height})")
         self.schedule_preview()
+
+    def paste_url(self):
+        """Replace the URL box with the clipboard text, and fetch it if it's a post link."""
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            self.info.config(text="Clipboard is empty")
+            return
+        self.url_var.set(text.strip())
+        if parse_tweet_url(self.url_var.get()):
+            self.fetch_tweet()
+        else:
+            self.info.config(text="Clipboard doesn't contain a Twitter/X post link")
 
     def fetch_tweet(self):
         url = self.url_var.get().strip()
