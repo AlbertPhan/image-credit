@@ -1,0 +1,18 @@
+# Image Credit
+
+A small desktop app that adds an artist's name on a black bar below an image.
+
+The bar height is a percentage of the image height, and the text size is a percentage of the bar height. This keeps the credit readable at any resolution.
+
+## Setup
+
+    pip install -r requirements.txt
+
+## Use
+
+    python image_credit.py            # then choose an image with "Open image…"
+    python image_credit.py photo.jpg  # open an image straight away
+
+Adjust the name, bar height, text size, font and alignment, and check the live preview. Click **Save as…** to choose an output path, or **Quick save** to save beside the source image with `_credit` appended to its filename. If that filename already exists, Quick save adds a number rather than overwriting it. The original image is not changed. Your last settings are saved to `settings.json`.
+
+The app checks both system-wide and current-user Windows font folders for fonts listed in `CANDIDATE_FONTS` in `image_credit.py`.
