@@ -1,3 +1,6 @@
 settings.json
 __pycache__/
 downloads/
+build/
+dist/
+*.spec

@@ -20,7 +20,11 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence, ImageTk
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    # Built EXE: code runs from a temp folder, so keep settings/downloads beside the .exe.
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
 TWEET_URL_RE = re.compile(
@@ -791,7 +795,17 @@ class App:
 
 def main():
     root = tk.Tk()
-    App(root, sys.argv[1] if len(sys.argv) > 1 else None)
+    # The EXE has no console, so show unexpected errors in a dialog instead of losing them.
+    def report_error(exc_type, exc, tb):
+        import traceback
+        messagebox.showerror("Image Credit error",
+                             "".join(traceback.format_exception(exc_type, exc, tb))[-2000:])
+    root.report_callback_exception = report_error
+    try:
+        App(root, sys.argv[1] if len(sys.argv) > 1 else None)
+    except Exception:
+        report_error(*sys.exc_info())
+        raise
     root.mainloop()
 
 

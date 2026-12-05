@@ -28,3 +28,9 @@ Two checkboxes control the MP4 options. Both are remembered in `settings.json`:
 Adjust the name, bar height, text size, font and alignment, and check the live preview. Click **Save as…** to choose an output path, or **Quick save** to save with `_credit` appended to the filename. By default Quick save puts the file beside the source image. Use **Quick save to → Change folder…** to send credited images to a separate folder, or **Same as image** to switch back. The **Open** buttons next to **Download to** and **Quick save to** open those folders in Explorer. If that filename already exists, Quick save adds a number rather than overwriting it. The original image is not changed. Your last settings are saved to `settings.json`.
 
 The app checks both system-wide and current-user Windows font folders for fonts listed in `CANDIDATE_FONTS` in `image_credit.py`.
+
+## Build a standalone EXE
+
+Double-click `build_exe.bat` (or run it from a terminal). It installs PyInstaller and builds `dist\ImageCredit.exe`, a single file of about 73 MB that runs without Python and includes ffmpeg for GIF and video support.
+
+The EXE keeps `settings.json` and its default `downloads/` folder in the same folder as the EXE, so put it somewhere you can write to (not `Program Files`). To keep your current settings, copy `settings.json` next to it. It takes a few seconds to start because a single-file EXE unpacks itself each launch, and Windows SmartScreen may warn about an unknown publisher the first time it runs.
