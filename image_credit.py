@@ -428,12 +428,12 @@ class App:
         url_entry = ttk.Entry(url_row, textvariable=self.url_var)
         url_entry.pack(side="left", fill="x", expand=True, padx=6)
         url_entry.bind("<Return>", lambda e: self.fetch_tweet())
-        paste_btn = ttk.Button(url_row, text="Paste", command=self.paste_url)
+        paste_btn = ttk.Button(url_row, text="Paste and Download", command=self.paste_url)
         paste_btn.pack(side="left", padx=(0, 6))
-        paste_save_btn = ttk.Button(url_row, text="Paste & quick save",
+        paste_save_btn = ttk.Button(url_row, text="Paste, DL, & quick save",
                                     command=lambda: self.paste_url(quick_save=True))
         paste_save_btn.pack(side="left", padx=(0, 6))
-        self.fetch_btn = ttk.Button(url_row, text="Fetch", command=self.fetch_tweet)
+        self.fetch_btn = ttk.Button(url_row, text="Download", command=self.fetch_tweet)
         self.fetch_btn.pack(side="left")
         self.fetch_buttons = (paste_btn, paste_save_btn, self.fetch_btn)
 
@@ -445,6 +445,7 @@ class App:
         ttk.Checkbutton(dir_row, text="Keep GIFs/videos as MP4", variable=self.download_as_video_var,
                         command=lambda: save_settings(self.current_settings())).pack(side="left", padx=(0, 6))
         ttk.Button(dir_row, text="Change folder…", command=self.choose_download_dir).pack(side="left")
+        ttk.Button(dir_row, text="Open", command=self.open_download_dir).pack(side="left", padx=(6, 0))
 
         qs_row = ttk.Frame(root, padding=(6, 0, 6, 6))
         qs_row.pack(fill="x")
@@ -456,6 +457,7 @@ class App:
         ttk.Button(qs_row, text="Change folder…", command=self.choose_quick_save_dir).pack(side="left")
         ttk.Button(qs_row, text="Same as image", command=lambda: self.set_quick_save_dir("")).pack(
             side="left", padx=(6, 0))
+        ttk.Button(qs_row, text="Open", command=self.open_quick_save_dir).pack(side="left", padx=(6, 0))
 
         self.preview = tk.Label(root, bg="#333333")
         self.preview.pack(fill="both", expand=True, padx=6)
@@ -517,6 +519,26 @@ class App:
         if path:
             self.download_dir_var.set(path)
             save_settings(self.current_settings())
+
+    def _open_folder(self, path):
+        """Open a folder in Explorer, creating it first if it doesn't exist yet."""
+        try:
+            os.makedirs(path, exist_ok=True)
+            os.startfile(path)
+        except OSError as e:
+            messagebox.showerror("Could not open folder", f"{path}\n\n{e}")
+
+    def open_download_dir(self):
+        self._open_folder(self.download_dir_var.get() or DOWNLOAD_DIR)
+
+    def open_quick_save_dir(self):
+        if self.quick_save_dir:
+            self._open_folder(self.quick_save_dir)
+        elif self.image_path:
+            self._open_folder(os.path.dirname(os.path.abspath(self.image_path)))
+        else:
+            messagebox.showinfo("No folder yet", "Quick save is set to save beside the image. "
+                                "Open an image first, or choose a quick save folder.")
 
     def choose_quick_save_dir(self):
         current = self.quick_save_dir or (os.path.dirname(self.image_path) if self.image_path else "")
