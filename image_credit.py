@@ -6,6 +6,7 @@ percentage of the bar, so the credit looks the same at any resolution.
 Run:  python image_credit.py [optional_image_path_or_twitter_url]
 """
 
+import io
 import json
 import os
 import re
@@ -53,10 +54,12 @@ for name, filename in CANDIDATE_FONTS.items():
 MIN_BAR_PX = 30      # bar never smaller than this, so tiny images stay legible
 MIN_FONT_PX = 8
 DEFAULTS = {"name": "", "bar_pct": 20, "text_pct": 60, "font": "Retro Gaming", "align": "center",
-            "download_dir": DOWNLOAD_DIR, "quick_save_dir": ""}
+            "download_dir": DOWNLOAD_DIR, "quick_save_dir": "",
+            "download_as_video": False, "save_as_video": False}
 SAME_AS_IMAGE = "Same folder as image"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff")
 ANIMATED_EXTS = (".gif", ".webp", ".png")
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
 # Limits when turning a regular video into a GIF, to keep file size and memory sane.
 VIDEO_GIF_MAX_SECONDS = 30
 VIDEO_GIF_MAX_FPS = 15
@@ -218,30 +221,77 @@ def find_ffmpeg():
         return shutil.which("ffmpeg")
 
 
+def run_ffmpeg(args, what):
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("GIF and video support needs ffmpeg: install it, "
+                           "or run  pip install imageio-ffmpeg")
+    result = subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", *args], capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", "replace").strip()[-500:]
+        raise RuntimeError(f"ffmpeg could not {what}:\n{err}")
+    return result.stdout
+
+
+def gif_limit_filter():
+    """ffmpeg filter prefix applying the VIDEO_GIF_* fps and size limits."""
+    side = VIDEO_GIF_MAX_SIDE
+    return (f"fps='min(source_fps,{VIDEO_GIF_MAX_FPS})',"
+            f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,")
+
+
+# Build a palette from the clip itself so colours stay accurate.
+GIF_PALETTE_FILTER = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5"
+
+
+def video_first_frame(path):
+    """Return the first frame of a video as a PIL image."""
+    data = run_ffmpeg(["-i", path, "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"],
+                      "read the video")
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    return img
+
+
+def credit_motion(src, dest, bar, to_gif, limit_gif=False):
+    """Add the credit bar image `bar` below every frame of a video or GIF using ffmpeg.
+
+    Writes an MP4 (H.264, keeps audio) or, with to_gif, an animated GIF.
+    """
+    bar_file = dest + ".bar.png"
+    bar.save(bar_file)
+    try:
+        stack = f"[0:v]pad=iw:ih+{bar.height}:0:0:black[p];[p][1:v]overlay=0:H-h"
+        if to_gif:
+            pre = gif_limit_filter() if limit_gif else ""
+            graph = f"{stack}[s];[s]{pre}{GIF_PALETTE_FILTER}"
+            trim = ["-t", str(VIDEO_GIF_MAX_SECONDS)] if limit_gif else []
+            run_ffmpeg([*trim, "-i", src, "-i", bar_file, "-filter_complex", graph,
+                        "-an", "-loop", "0", dest], "make the GIF")
+        else:
+            # H.264 needs even dimensions.
+            graph = f"{stack},pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[v]"
+            run_ffmpeg(["-i", src, "-i", bar_file, "-filter_complex", graph,
+                        "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-crf", "18",
+                        "-preset", "medium", "-c:a", "aac", "-b:a", "192k",
+                        "-movflags", "+faststart", dest], "make the MP4")
+    finally:
+        if os.path.exists(bar_file):
+            os.remove(bar_file)
+
+
 def mp4_to_gif(src, dest, limit=False):
     """Convert an MP4 to an animated GIF using ffmpeg.
 
     Twitter 'GIFs' are converted as-is. With limit=True (regular videos), the clip is
     trimmed and scaled down to the VIDEO_GIF_* limits, and the audio is dropped.
     """
-    ffmpeg = find_ffmpeg()
-    if not ffmpeg:
-        raise RuntimeError("Converting Twitter GIFs and videos needs ffmpeg: install it, "
-                           "or run  pip install imageio-ffmpeg")
-    pre, trim = "", []
-    if limit:
-        side = VIDEO_GIF_MAX_SIDE
-        pre = (f"fps='min(source_fps,{VIDEO_GIF_MAX_FPS})',"
-               f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease:flags=lanczos,")
-        trim = ["-t", str(VIDEO_GIF_MAX_SECONDS)]
-    # Build a palette from the clip itself so colours stay accurate.
-    vf = pre + "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5"
-    result = subprocess.run(
-        [ffmpeg, "-y", "-loglevel", "error", *trim, "-i", src, "-an", "-vf", vf, "-loop", "0", dest],
-        capture_output=True, text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if result.returncode != 0:
-        raise RuntimeError("ffmpeg could not convert the GIF:\n" + result.stderr.strip()[-500:])
+    pre = gif_limit_filter() if limit else ""
+    trim = ["-t", str(VIDEO_GIF_MAX_SECONDS)] if limit else []
+    run_ffmpeg([*trim, "-i", src, "-an", "-vf", pre + GIF_PALETTE_FILTER, "-loop", "0", dest],
+               "convert to GIF")
 
 
 def _download(url, path):
@@ -250,10 +300,10 @@ def _download(url, path):
         shutil.copyfileobj(r, f)
 
 
-def download_tweet_image(url, download_dir=DOWNLOAD_DIR):
+def download_tweet_image(url, download_dir=DOWNLOAD_DIR, keep_video=False):
     """Download the chosen photo/GIF/video from a tweet. Returns (local_path, handle, media_count).
 
-    GIFs and videos are converted to animated GIF files."""
+    GIFs and videos are converted to animated GIF files, or kept as MP4 with keep_video."""
     parsed = parse_tweet_url(url)
     if not parsed:
         raise ValueError("That doesn't look like a Twitter/X post URL.")
@@ -267,6 +317,10 @@ def download_tweet_image(url, download_dir=DOWNLOAD_DIR):
     os.makedirs(download_dir, exist_ok=True)
     stem = os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}")
 
+    if kind in ("gif", "video") and keep_video:
+        path = stem + ".mp4"
+        _download(media_url, path)
+        return path, handle, len(items)
     if kind in ("gif", "video"):
         path = stem + ".gif"
         tmp = stem + ".download.mp4"
@@ -310,13 +364,16 @@ def save_settings(s):
         pass
 
 
-def quick_save_path(image_path, out_dir=""):
-    """Path for a quick save: '<name>_credit.<ext>' in out_dir (or beside the image)."""
-    base, ext = os.path.splitext(image_path)
+def quick_save_path(image_path, out_dir="", ext=None):
+    """Path for a quick save: '<name>_credit.<ext>' in out_dir (or beside the image).
+
+    ext overrides the output extension (default: same as the source)."""
+    base, src_ext = os.path.splitext(image_path)
+    ext = ext or src_ext
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
         base = os.path.join(out_dir, os.path.basename(base))
-    if ext.lower() not in IMAGE_EXTS:
+    if ext.lower() not in IMAGE_EXTS + (".mp4",):
         ext = ".jpg"
 
     path = base + "_credit" + ext.lower()
@@ -333,6 +390,7 @@ class App:
         self.image = None
         self.image_path = None
         self.animation = None  # (frames, durations, loop) for animated GIF/WebP/PNG
+        self.video_path = None  # set when the loaded file is a video
         self._preview_job = None
         self._photo = None
 
@@ -349,6 +407,8 @@ class App:
         self.download_dir_var = tk.StringVar(value=s["download_dir"] or DOWNLOAD_DIR)
         self.quick_save_dir = s["quick_save_dir"]
         self.quick_save_label = tk.StringVar(value=self.quick_save_dir or SAME_AS_IMAGE)
+        self.download_as_video_var = tk.BooleanVar(value=bool(s["download_as_video"]))
+        self.save_as_video_var = tk.BooleanVar(value=bool(s["save_as_video"]))
 
         top = ttk.Frame(root, padding=6)
         top.pack(fill="x")
@@ -382,6 +442,8 @@ class App:
         ttk.Label(dir_row, text="Download to:").pack(side="left")
         ttk.Label(dir_row, textvariable=self.download_dir_var, foreground="#555555").pack(
             side="left", fill="x", expand=True, padx=6)
+        ttk.Checkbutton(dir_row, text="Keep GIFs/videos as MP4", variable=self.download_as_video_var,
+                        command=lambda: save_settings(self.current_settings())).pack(side="left", padx=(0, 6))
         ttk.Button(dir_row, text="Change folder…", command=self.choose_download_dir).pack(side="left")
 
         qs_row = ttk.Frame(root, padding=(6, 0, 6, 6))
@@ -389,6 +451,8 @@ class App:
         ttk.Label(qs_row, text="Quick save to:").pack(side="left")
         ttk.Label(qs_row, textvariable=self.quick_save_label, foreground="#555555").pack(
             side="left", fill="x", expand=True, padx=6)
+        ttk.Checkbutton(qs_row, text="Save GIFs/videos as MP4", variable=self.save_as_video_var,
+                        command=lambda: save_settings(self.current_settings())).pack(side="left", padx=(0, 6))
         ttk.Button(qs_row, text="Change folder…", command=self.choose_quick_save_dir).pack(side="left")
         ttk.Button(qs_row, text="Same as image", command=lambda: self.set_quick_save_dir("")).pack(
             side="left", padx=(6, 0))
@@ -438,7 +502,9 @@ class App:
         return {"name": self.name_var.get(), "bar_pct": self.bar_var.get(),
                 "text_pct": self.text_var.get(), "font": self.font_var.get(),
                 "align": self.align_var.get(), "download_dir": self.download_dir_var.get(),
-                "quick_save_dir": self.quick_save_dir}
+                "quick_save_dir": self.quick_save_dir,
+                "download_as_video": self.download_as_video_var.get(),
+                "save_as_video": self.save_as_video_var.get()}
 
     def _ask_dir(self, title, current):
         path = filedialog.askdirectory(
@@ -465,25 +531,31 @@ class App:
 
     def open_image(self):
         path = filedialog.askopenfilename(
-            title="Open image",
-            filetypes=[("Images", " ".join("*" + e for e in IMAGE_EXTS)), ("All files", "*.*")])
+            title="Open image or video",
+            filetypes=[("Images and videos", " ".join("*" + e for e in IMAGE_EXTS + VIDEO_EXTS)),
+                       ("Images", " ".join("*" + e for e in IMAGE_EXTS)),
+                       ("Videos", " ".join("*" + e for e in VIDEO_EXTS)), ("All files", "*.*")])
         if path:
             self.load(path)
 
     def load(self, path):
+        animation = video = None
         try:
-            img = Image.open(path)
-            animation = read_animation(img)
-            if animation:
-                img = animation[0][0]
+            if path.lower().endswith(VIDEO_EXTS):
+                img, video = video_first_frame(path), path
             else:
-                img = ImageOps.exif_transpose(img)
-                img.load()
+                img = Image.open(path)
+                animation = read_animation(img)
+                if animation:
+                    img = animation[0][0]
+                else:
+                    img = ImageOps.exif_transpose(img)
+                    img.load()
         except Exception as e:
-            messagebox.showerror("Could not open image", str(e))
+            messagebox.showerror("Could not open file", str(e))
             return False
-        self.image, self.image_path, self.animation = img, path, animation
-        frames = f", {len(animation[0])} frames" if animation else ""
+        self.image, self.image_path, self.animation, self.video_path = img, path, animation, video
+        frames = f", {len(animation[0])} frames" if animation else ", video" if video else ""
         self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height}{frames})")
         self.schedule_preview()
         return True
@@ -516,12 +588,13 @@ class App:
             b.config(state="disabled")
         self.info.config(text="Downloading…")
         download_dir = self.download_dir_var.get()
+        keep_video = self.download_as_video_var.get()
 
         box = []
 
         def work():
             try:
-                box.append(download_tweet_image(url, download_dir))
+                box.append(download_tweet_image(url, download_dir, keep_video))
             except Exception as e:
                 box.append(e)
 
@@ -577,12 +650,12 @@ class App:
             messagebox.showinfo("Nothing to save", "Open an image first.")
             return
         base, ext = os.path.splitext(self.image_path)
-        ext = ext.lower() if ext.lower() in IMAGE_EXTS else ".jpg"
+        ext = self._motion_ext() or (ext.lower() if ext.lower() in IMAGE_EXTS else ".jpg")
         path = filedialog.asksaveasfilename(
             title="Save image", initialdir=os.path.dirname(self.image_path),
             initialfile=os.path.basename(base) + "_credit" + ext, defaultextension=ext,
             filetypes=[("JPEG", "*.jpg *.jpeg"), ("PNG", "*.png"), ("WebP", "*.webp"), ("GIF", "*.gif"),
-                       ("All files", "*.*")])
+                       ("MP4 video", "*.mp4"), ("All files", "*.*")])
         if not path:
             return
         self._save_image_to_path(path)
@@ -592,15 +665,31 @@ class App:
             messagebox.showinfo("Nothing to save", "Open an image first.")
             return
         try:
-            path = quick_save_path(self.image_path, self.quick_save_dir)
+            path = quick_save_path(self.image_path, self.quick_save_dir, self._motion_ext())
         except OSError as e:
             messagebox.showerror("Could not save", f"Quick save folder is not usable:\n{e}")
             return
         self._save_image_to_path(path)
 
+    def _motion_ext(self):
+        """Output extension for GIF/video sources (per the MP4 checkbox), else None."""
+        if self.animation or self.video_path:
+            return ".mp4" if self.save_as_video_var.get() else ".gif"
+        return None
+
     def _save_image_to_path(self, path):
+        ext = os.path.splitext(path)[1].lower()
         try:
-            if self.animation and path.lower().endswith(ANIMATED_EXTS):
+            if ext == ".mp4":
+                if not (self.animation or self.video_path):
+                    messagebox.showerror("Could not save", "MP4 output is only for GIFs and videos.")
+                    return
+                self._save_motion_with_ffmpeg(path, to_gif=False)
+                return
+            if self.video_path and ext == ".gif":
+                self._save_motion_with_ffmpeg(path, to_gif=True)
+                return
+            if self.animation and ext in ANIMATED_EXTS:
                 self._save_animation_in_background(path)
                 return
             out = self.compose()
@@ -615,19 +704,44 @@ class App:
         self.info.config(text=f"Saved {os.path.basename(path)}")
 
     def _save_animation_in_background(self, path):
-        """Long animations take seconds to render, so save them off the UI thread."""
+        """Save an animated GIF/WebP/PNG with Pillow, adding the bar to every frame."""
         frames, durations, loop = self.animation
         s = self.current_settings()
+
+        def job():
+            out = render_animation(frames, s["name"], s["bar_pct"], s["text_pct"], s["font"], s["align"])
+            save_animation(out, durations, loop, path)
+
+        self._run_save_in_background(path, job, f"Saving animation ({len(frames)} frames)…",
+                                     f" ({len(frames)} frames)")
+
+    def _save_motion_with_ffmpeg(self, path, to_gif):
+        """Save a video (or GIF) with the credit bar using ffmpeg, as MP4 or GIF."""
+        s = self.current_settings()
+        first = self.compose()
+        bar = first.crop((0, self.image.height, first.width, first.height))
+        src = self.video_path or self.image_path
+        # Videos turned into GIFs get the same size/fps/length limits as downloads.
+        limit = bool(self.video_path) and to_gif
+
+        def job():
+            credit_motion(src, path, bar, to_gif, limit_gif=limit)
+
+        kind = "GIF" if to_gif else "MP4"
+        self._run_save_in_background(path, job, f"Saving {kind}…", "", settings=s)
+
+    def _run_save_in_background(self, path, job, busy_text, done_suffix, settings=None):
+        """Run a slow save off the UI thread; the UI thread polls for the result."""
+        s = settings or self.current_settings()
         buttons = self.save_buttons + self.fetch_buttons
         for b in buttons:
             b.config(state="disabled")
-        self.info.config(text=f"Saving animation ({len(frames)} frames)…")
+        self.info.config(text=busy_text)
         box = []
 
         def work():
             try:
-                out = render_animation(frames, s["name"], s["bar_pct"], s["text_pct"], s["font"], s["align"])
-                save_animation(out, durations, loop, path)
+                job()
                 box.append(None)
             except Exception as e:
                 box.append(e)
@@ -643,7 +757,7 @@ class App:
                 messagebox.showerror("Could not save", str(box[0]))
                 return
             save_settings(s)
-            self.info.config(text=f"Saved {os.path.basename(path)} ({len(frames)} frames)")
+            self.info.config(text=f"Saved {os.path.basename(path)}{done_suffix}")
 
         threading.Thread(target=work, daemon=True).start()
         self.root.after(100, poll)

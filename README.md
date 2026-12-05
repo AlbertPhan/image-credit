@@ -18,7 +18,12 @@ To credit art from Twitter/X, click **Paste** to paste the post link from your c
 
 GIFs and videos work too. Twitter stores GIFs as short videos, so the app converts them back to real animated GIFs with ffmpeg. Regular videos are also converted to GIFs, with the sound removed. To keep the file size down, video GIFs are limited to the first 30 seconds, 15 fps and 720 px on the longest side (change `VIDEO_GIF_*` at the top of `image_credit.py` to adjust). Twitter GIFs are converted without limits. Converting needs either `pip install imageio-ffmpeg` (listed in `requirements.txt`) or `ffmpeg` on your PATH.
 
-You can also open animated GIF, WebP or PNG files directly. The preview shows the first frame. Saving as `.gif`, `.webp` or `.png` adds the credit bar to every frame and keeps the timing; saving as `.jpg` keeps only the first frame.
+You can also open animated GIF, WebP or PNG files, and videos (`.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`), directly. The preview shows the first frame. Saving as `.gif`, `.webp` or `.png` adds the credit bar to every frame and keeps the timing; saving as `.jpg` keeps only the first frame. Saving as `.mp4` works for GIFs and videos, and keeps a video's sound.
+
+Two checkboxes control the MP4 options. Both are remembered in `settings.json`:
+
+- **Keep GIFs/videos as MP4** (next to **Download to**): save fetched GIFs and videos as the original MP4 instead of converting them to GIF. No size or length limits apply.
+- **Save GIFs/videos as MP4** (next to **Quick save to**): Quick save writes credited GIFs and videos as MP4 instead of GIF. **Save as…** also suggests `.mp4`. When a video is saved as a GIF, the `VIDEO_GIF_*` limits apply.
 
 Adjust the name, bar height, text size, font and alignment, and check the live preview. Click **Save as…** to choose an output path, or **Quick save** to save with `_credit` appended to the filename. By default Quick save puts the file beside the source image. Use **Quick save to → Change folder…** to send credited images to a separate folder, or **Same as image** to switch back. If that filename already exists, Quick save adds a number rather than overwriting it. The original image is not changed. Your last settings are saved to `settings.json`.
 
