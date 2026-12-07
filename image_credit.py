@@ -188,10 +188,19 @@ def _fx_video_item(m):
     raise RuntimeError(f"fxtwitter returned a {kind} without an MP4 URL")
 
 
-def fetch_tweet_info(tweet_id):
-    """Return (screen_name, [(kind, url)]) using public tweet-embed APIs.
+def _thumb_url(url):
+    """Small version of a Twitter image URL, for picker thumbnails."""
+    if "pbs.twimg.com/" in url:
+        return url.split("?")[0] + "?name=small"
+    return url
 
-    kind is "photo", "gif" (Twitter serves GIFs as silent MP4 videos) or "video".
+
+def fetch_tweet_info(tweet_id):
+    """Return (screen_name, [item]) using public tweet-embed APIs.
+
+    Each item is a dict: kind ("photo", "gif", "gif_file" or "video"), url (what to download),
+    thumb (small preview image URL or None) and duration (seconds, videos only, or None).
+    Twitter serves GIFs as silent MP4 videos.
     """
     errors = []
     try:
@@ -199,22 +208,56 @@ def fetch_tweet_info(tweet_id):
         items = []
         for m in (t.get("media") or {}).get("all", []):
             if m.get("type") == "photo":
-                items.append(("photo", m["url"]))
+                items.append({"kind": "photo", "url": m["url"], "thumb": _thumb_url(m["url"]),
+                              "duration": None})
             elif m.get("type") in ("gif", "video"):
-                items.append(_fx_video_item(m))
+                kind, url = _fx_video_item(m)
+                thumb = m.get("thumbnail_url")
+                if not thumb and ".mp4" not in m.get("url", ""):
+                    thumb = m.get("url")  # GIF entries sometimes carry the poster image here
+                items.append({"kind": kind, "url": url, "thumb": thumb and _thumb_url(thumb),
+                              "duration": m.get("duration") or None})
         return t["author"]["screen_name"], items
     except Exception as e:
         errors.append(f"fxtwitter: {e}")
     try:
         t = _get_json(f"https://api.vxtwitter.com/Twitter/status/{tweet_id}")
         kinds = {"image": "photo", "gif": "gif", "video": "video"}
-        items = [(kinds[m["type"]], m["url"]) for m in t.get("media_extended", []) if m.get("type") in kinds]
+        items = []
+        for m in t.get("media_extended", []):
+            if m.get("type") not in kinds:
+                continue
+            kind = kinds[m["type"]]
+            thumb = m.get("thumbnail_url") or (m["url"] if kind == "photo" else None)
+            ms = m.get("duration_millis")
+            items.append({"kind": kind, "url": m["url"], "thumb": thumb and _thumb_url(thumb),
+                          "duration": ms / 1000 if ms else None})
         if not items:
-            items = [("photo", u) for u in t.get("mediaURLs", []) if "/media/" in u]
+            items = [{"kind": "photo", "url": u, "thumb": _thumb_url(u), "duration": None}
+                     for u in t.get("mediaURLs", []) if "/media/" in u]
         return t["user_screen_name"], items
     except Exception as e:
         errors.append(f"vxtwitter: {e}")
     raise RuntimeError("Could not fetch tweet.\n" + "\n".join(errors))
+
+
+def describe_item(item):
+    """Short label for a media item, e.g. 'Photo', 'GIF' or 'Video 1:05'."""
+    if item["kind"] == "video":
+        d = item.get("duration")
+        return f"Video {int(d) // 60}:{int(d) % 60:02d}" if d else "Video"
+    return "Photo" if item["kind"] == "photo" else "GIF"
+
+
+def fetch_thumbnail(url, size=160):
+    """Download a preview image and shrink it to fit a size x size box."""
+    req = urllib.request.Request(url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        img = Image.open(io.BytesIO(r.read()))
+        img.load()
+    img = img.convert("RGB")
+    img.thumbnail((size, size), Image.LANCZOS)
+    return img
 
 
 def find_ffmpeg():
@@ -304,27 +347,15 @@ def _download(url, path):
         shutil.copyfileobj(r, f)
 
 
-def download_tweet_image(url, download_dir=DOWNLOAD_DIR, keep_video=False):
-    """Download the chosen photo/GIF/video from a tweet. Returns (local_path, handle, media_count).
+def download_media_item(item, stem, keep_video=False):
+    """Download one media item to `stem` + extension and return the file path.
 
     GIFs and videos are converted to animated GIF files, or kept as MP4 with keep_video."""
-    parsed = parse_tweet_url(url)
-    if not parsed:
-        raise ValueError("That doesn't look like a Twitter/X post URL.")
-    tweet_id, index = parsed
-    handle, items = fetch_tweet_info(tweet_id)
-    if not items:
-        raise RuntimeError(f"Post by @{handle} has no photos, GIFs or videos.")
-    if index is None or not 0 <= index < len(items):
-        index = 0
-    kind, media_url = items[index]
-    os.makedirs(download_dir, exist_ok=True)
-    stem = os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}")
-
+    kind, media_url = item["kind"], item["url"]
     if kind in ("gif", "video") and keep_video:
         path = stem + ".mp4"
         _download(media_url, path)
-        return path, handle, len(items)
+        return path
     if kind in ("gif", "video"):
         path = stem + ".gif"
         tmp = stem + ".download.mp4"
@@ -334,18 +365,101 @@ def download_tweet_image(url, download_dir=DOWNLOAD_DIR, keep_video=False):
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        return path, handle, len(items)
+        return path
     if kind == "gif_file":
         path = stem + ".gif"
         _download(media_url, path)
-        return path, handle, len(items)
+        return path
 
     if "pbs.twimg.com/media/" in media_url and "name=" not in media_url:
         media_url += ("&" if "?" in media_url else "?") + "name=orig"
     ext = os.path.splitext(media_url.split("?")[0])[1].lower() or ".jpg"
     path = stem + ext
     _download(media_url, path)
+    return path
+
+
+def media_stem(download_dir, handle, tweet_id, index):
+    os.makedirs(download_dir, exist_ok=True)
+    return os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}")
+
+
+def download_tweet_image(url, download_dir=DOWNLOAD_DIR, keep_video=False):
+    """Download one photo/GIF/video from a tweet (the /photo/N one, else the first).
+
+    Returns (local_path, handle, media_count)."""
+    parsed = parse_tweet_url(url)
+    if not parsed:
+        raise ValueError("That doesn't look like a Twitter/X post URL.")
+    tweet_id, index = parsed
+    handle, items = fetch_tweet_info(tweet_id)
+    if not items:
+        raise RuntimeError(f"Post by @{handle} has no photos, GIFs or videos.")
+    if index is None or not 0 <= index < len(items):
+        index = 0
+    path = download_media_item(items[index], media_stem(download_dir, handle, tweet_id, index), keep_video)
     return path, handle, len(items)
+
+
+def load_media(path):
+    """Open an image, animation or video. Returns (first_frame, animation_or_None, is_video)."""
+    if path.lower().endswith(VIDEO_EXTS):
+        return video_first_frame(path), None, True
+    img = Image.open(path)
+    animation = read_animation(img)
+    if animation:
+        return animation[0][0], animation, False
+    img = ImageOps.exif_transpose(img)
+    img.load()
+    return img, None, False
+
+
+def is_motion_file(path):
+    """True for videos and animated images (without decoding every frame)."""
+    if path.lower().endswith(VIDEO_EXTS):
+        return True
+    try:
+        with Image.open(path) as img:
+            return getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1
+    except Exception:
+        return False
+
+
+def file_thumbnail(path, size=64):
+    """Small RGB thumbnail of a file's first frame."""
+    if path.lower().endswith(VIDEO_EXTS):
+        img = video_first_frame(path)
+    else:
+        img = Image.open(path)
+        img.seek(0)
+    img = img.convert("RGB")
+    img.thumbnail((size, size), Image.LANCZOS)
+    return img
+
+
+def credit_file(src, dest, s):
+    """Add the credit bar to `src` and write it to `dest`; the format follows dest's extension.
+
+    s holds name, bar_pct, text_pct, font and align. Videos and GIFs can be written as MP4 or
+    GIF (videos turned into GIFs get the VIDEO_GIF_* limits); a still image can't become an MP4.
+    """
+    img, animation, is_video = load_media(src)
+    ext = os.path.splitext(dest)[1].lower()
+    args = (s["name"], s["bar_pct"], s["text_pct"], s["font"], s["align"])
+    first = render(img, *args)
+    if ext == ".mp4" or (is_video and ext == ".gif"):
+        if not (animation or is_video):
+            raise ValueError("MP4 output is only for GIFs and videos.")
+        bar = first.crop((0, img.height, first.width, first.height))
+        to_gif = ext == ".gif"
+        credit_motion(src, dest, bar, to_gif, limit_gif=is_video and to_gif)
+    elif animation and ext in ANIMATED_EXTS:
+        frames, durations, loop = animation
+        save_animation(render_animation(frames, *args), durations, loop, dest)
+    elif ext in (".jpg", ".jpeg"):
+        first.save(dest, quality=95, subsampling=0)
+    else:
+        first.save(dest)
 
 
 def load_settings():
@@ -388,6 +502,113 @@ def quick_save_path(image_path, out_dir="", ext=None):
     return path
 
 
+class MediaPicker(tk.Toplevel):
+    """Dialog showing every photo/GIF/video in a post, with checkboxes to choose which to get."""
+
+    THUMB = 160
+
+    def __init__(self, parent, handle, items, quick_save, on_done, on_cancel):
+        super().__init__(parent)
+        self.items, self.on_done, self.on_cancel = items, on_done, on_cancel
+        self.title(f"@{handle}: {len(items)} items in this post")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+
+        grid = ttk.Frame(self, padding=10)
+        grid.pack()
+        self.vars, self.thumb_labels, self._photos = [], [], {}
+        cols = 4 if len(items) > 4 else len(items)
+        for i, item in enumerate(items):
+            card = ttk.Frame(grid, padding=4)
+            card.grid(row=i // cols, column=i % cols, padx=4, pady=4, sticky="n")
+            thumb = tk.Label(card, text="Loading…" if item.get("thumb") else "No preview",
+                             width=22, height=10, bg="#333333", fg="#bbbbbb", cursor="hand2")
+            thumb.pack()
+            var = tk.BooleanVar(value=True)
+            thumb.bind("<Button-1>", lambda e, v=var: (v.set(not v.get()), self._update_buttons()))
+            ttk.Checkbutton(card, text=f"{i + 1}. {describe_item(item)}", variable=var,
+                            command=self._update_buttons).pack(pady=(4, 0))
+            self.vars.append(var)
+            self.thumb_labels.append(thumb)
+
+        bar = ttk.Frame(self, padding=(10, 0, 10, 10))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Select all", command=lambda: self._set_all(True)).pack(side="left")
+        ttk.Button(bar, text="Select none", command=lambda: self._set_all(False)).pack(side="left", padx=6)
+        ttk.Button(bar, text="Cancel", command=self.cancel).pack(side="right")
+        self.save_btn = ttk.Button(bar, text="Download & quick save selected",
+                                   command=lambda: self.finish(True))
+        self.save_btn.pack(side="right", padx=6)
+        self.dl_btn = ttk.Button(bar, text="Download selected", command=lambda: self.finish(False))
+        self.dl_btn.pack(side="right")
+        default = self.save_btn if quick_save else self.dl_btn
+        default.focus_set()
+        self.bind("<Return>", lambda e: default.invoke())
+        self.bind("<Escape>", lambda e: self.cancel())
+
+        self._load_thumbnails()
+        self.grab_set()
+
+    def selected(self):
+        return [i for i, v in enumerate(self.vars) if v.get()]
+
+    def _set_all(self, value):
+        for v in self.vars:
+            v.set(value)
+        self._update_buttons()
+
+    def _update_buttons(self):
+        n = len(self.selected())
+        state = "normal" if n else "disabled"
+        self.dl_btn.config(state=state, text=f"Download selected ({n})")
+        self.save_btn.config(state=state, text=f"Download & quick save selected ({n})")
+
+    def _load_thumbnails(self):
+        self._update_buttons()
+        results = {}
+
+        def work():
+            for i, item in enumerate(self.items):
+                if item.get("thumb"):
+                    try:
+                        results[i] = fetch_thumbnail(item["thumb"], self.THUMB)
+                    except Exception:
+                        results[i] = None
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            for i, img in list(results.items()):
+                if i in self._photos:
+                    continue
+                label = self.thumb_labels[i]
+                if img is None:
+                    label.config(text="No preview")
+                    self._photos[i] = None
+                else:
+                    self._photos[i] = ImageTk.PhotoImage(img)
+                    label.config(image=self._photos[i], text="", width=self.THUMB, height=self.THUMB)
+            if len(self._photos) < sum(1 for it in self.items if it.get("thumb")):
+                self.after(100, poll)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(100, poll)
+
+    def finish(self, quick_save):
+        chosen = self.selected()
+        if not chosen:
+            return
+        self.grab_release()
+        self.destroy()
+        self.on_done(chosen, quick_save)
+
+    def cancel(self):
+        self.grab_release()
+        self.destroy()
+        self.on_cancel()
+
+
 class App:
     def __init__(self, root, initial_path=None):
         self.root = root
@@ -395,6 +616,8 @@ class App:
         self.image_path = None
         self.animation = None  # (frames, durations, loop) for animated GIF/WebP/PNG
         self.video_path = None  # set when the loaded file is a video
+        self.batch = []  # files downloaded together from one post, shown as a strip
+        self._batch_photos = []
         self._preview_job = None
         self._photo = None
 
@@ -465,6 +688,8 @@ class App:
 
         self.preview = tk.Label(root, bg="#333333")
         self.preview.pack(fill="both", expand=True, padx=6)
+        # Strip of items downloaded from one post; packed above the preview when in use.
+        self.batch_frame = ttk.Frame(root, padding=(6, 0, 6, 6))
         self.preview.bind("<Configure>", lambda e: self.schedule_preview())
 
         ctl = ttk.Frame(root, padding=8)
@@ -565,23 +790,18 @@ class App:
             self.load(path)
 
     def load(self, path):
-        animation = video = None
         try:
-            if path.lower().endswith(VIDEO_EXTS):
-                img, video = video_first_frame(path), path
-            else:
-                img = Image.open(path)
-                animation = read_animation(img)
-                if animation:
-                    img = animation[0][0]
-                else:
-                    img = ImageOps.exif_transpose(img)
-                    img.load()
+            img, animation, is_video = load_media(path)
         except Exception as e:
             messagebox.showerror("Could not open file", str(e))
             return False
-        self.image, self.image_path, self.animation, self.video_path = img, path, animation, video
-        frames = f", {len(animation[0])} frames" if animation else ", video" if video else ""
+        self.image, self.image_path, self.animation = img, path, animation
+        self.video_path = path if is_video else None
+        if path not in self.batch:
+            self._clear_batch()
+        else:
+            self._highlight_batch()
+        frames = f", {len(animation[0])} frames" if animation else ", video" if is_video else ""
         self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height}{frames})")
         self.schedule_preview()
         return True
@@ -589,7 +809,7 @@ class App:
     def paste_url(self, quick_save=False):
         """Replace the URL box with the clipboard text, and fetch it if it's a post link.
 
-        With quick_save, the downloaded image is quick-saved as soon as it loads."""
+        With quick_save, the downloaded media is quick-saved as soon as it loads."""
         try:
             text = self.root.clipboard_get()
         except tk.TclError:
@@ -601,55 +821,190 @@ class App:
         else:
             self.info.config(text="Clipboard doesn't contain a Twitter/X post link")
 
-    def fetch_tweet(self, quick_save=False):
-        url = self.url_var.get().strip()
-        if not url:
-            return
-        if not parse_tweet_url(url):
-            messagebox.showerror("Not a post URL", "Paste a link like https://x.com/artist/status/123…")
-            return
-        if str(self.fetch_btn["state"]) == "disabled":
-            return  # a download is already running
-        for b in self.fetch_buttons:
-            b.config(state="disabled")
-        self.info.config(text="Downloading…")
-        download_dir = self.download_dir_var.get()
-        keep_video = self.download_as_video_var.get()
+    def _set_busy(self, busy, buttons=None):
+        for b in buttons or (self.save_buttons + self.fetch_buttons):
+            b.config(state="disabled" if busy else "normal")
 
-        box = []
+    def _background(self, job, on_done):
+        """Run job(progress) off the UI thread, then on_done(result_or_exception) on it.
+
+        job may call progress(text) to update the status line. Tk isn't thread-safe, so the
+        worker only stores values and the UI thread polls for them."""
+        box, status = [], [None]
 
         def work():
             try:
-                box.append(download_tweet_image(url, download_dir, keep_video))
+                box.append(job(lambda text: status.__setitem__(0, text)))
             except Exception as e:
                 box.append(e)
 
-        # Tk isn't thread-safe, so the worker only stores its result and the
-        # UI thread polls for it.
         def poll():
+            if status[0]:
+                self.info.config(text=status[0])
+                status[0] = None
             if box:
-                self._fetch_done(box[0], quick_save)
+                on_done(box[0])
             else:
                 self.root.after(100, poll)
 
         threading.Thread(target=work, daemon=True).start()
         self.root.after(100, poll)
 
-    def _fetch_done(self, result, quick_save=False):
-        for b in self.fetch_buttons:
-            b.config(state="normal")
+    def fetch_tweet(self, quick_save=False):
+        url = self.url_var.get().strip()
+        if not url:
+            return
+        parsed = parse_tweet_url(url)
+        if not parsed:
+            messagebox.showerror("Not a post URL", "Paste a link like https://x.com/artist/status/123…")
+            return
+        if str(self.fetch_btn["state"]) == "disabled":
+            return  # a download is already running
+        self._set_busy(True, self.fetch_buttons)
+        self.info.config(text="Looking up post…")
+        tweet_id, index = parsed
+        self._background(lambda progress: fetch_tweet_info(tweet_id),
+                         lambda result: self._info_done(result, tweet_id, index, quick_save))
+
+    def _info_done(self, result, tweet_id, index, quick_save):
         if isinstance(result, Exception):
+            self._set_busy(False, self.fetch_buttons)
             self.info.config(text="Download failed")
             messagebox.showerror("Could not download", str(result))
             return
-        path, handle, count = result
-        self.name_var.set(f"X: @{handle}")
-        if not self.load(path):
+        handle, items = result
+        if not items:
+            self._set_busy(False, self.fetch_buttons)
+            self.info.config(text="Nothing to download")
+            messagebox.showerror("Could not download", f"Post by @{handle} has no photos, GIFs or videos.")
             return
-        if quick_save:
-            self.quick_save_image()
-        if count > 1:
-            self.info.config(text=self.info.cget("text") + f"  [post has {count} photos/videos; add /photo/N to the URL for others]")
+        if index is not None and 0 <= index < len(items):
+            chosen = [index]  # the link points at one specific photo/video
+        elif len(items) == 1:
+            chosen = [0]
+        else:
+            self.info.config(text=f"Choose what to download from @{handle}'s post…")
+
+            def cancelled():
+                self._set_busy(False, self.fetch_buttons)
+                self.info.config(text="Download cancelled")
+
+            MediaPicker(self.root, handle, items, quick_save,
+                        lambda sel, qs: self._download_items(handle, tweet_id, items, sel, qs), cancelled)
+            return
+        self._download_items(handle, tweet_id, items, chosen, quick_save)
+
+    def _download_items(self, handle, tweet_id, items, indices, quick_save):
+        download_dir = self.download_dir_var.get()
+        keep_video = self.download_as_video_var.get()
+        self._set_busy(True, self.fetch_buttons)
+
+        def job(progress):
+            results = []
+            for n, i in enumerate(indices, 1):
+                progress(f"Downloading {n} of {len(indices)} ({describe_item(items[i])})…"
+                         if len(indices) > 1 else "Downloading…")
+                try:
+                    path = download_media_item(items[i], media_stem(download_dir, handle, tweet_id, i),
+                                               keep_video)
+                    thumb = file_thumbnail(path) if len(indices) > 1 else None
+                    results.append((i, path, thumb))
+                except Exception as e:
+                    results.append((i, e, None))
+            return results
+
+        self._background(job, lambda results: self._downloads_done(handle, results, quick_save))
+
+    def _downloads_done(self, handle, results, quick_save):
+        self._set_busy(False, self.fetch_buttons)
+        if isinstance(results, Exception):  # unexpected failure outside the per-item handling
+            results = [(0, results, None)]
+        ok = [(path, thumb) for _, path, thumb in results if not isinstance(path, Exception)]
+        failed = [(i, err) for i, err, _ in results if isinstance(err, Exception)]
+        if ok:
+            self.name_var.set(f"X: @{handle}")
+            if len(ok) > 1:
+                self._show_batch([p for p, _ in ok], [t for _, t in ok])
+            else:
+                self._clear_batch()
+            if self.load(ok[0][0]) and quick_save:
+                if len(ok) > 1:
+                    self.quick_save_all()
+                else:
+                    self.quick_save_image()
+        if failed:
+            details = "\n".join(f"Item {i + 1}: {err}" for i, err in failed)
+            if not ok:
+                self.info.config(text="Download failed")
+            messagebox.showerror("Could not download",
+                                 f"{len(failed)} of {len(results)} item(s) failed:\n\n{details}")
+
+    # ------------------------------------------------------------ batch strip
+    def _show_batch(self, paths, thumbs):
+        self._clear_batch()
+        self.batch = list(paths)
+        ttk.Label(self.batch_frame, text="From this post:").pack(side="left", padx=(0, 6))
+        self._batch_buttons = []
+        for path, thumb in zip(paths, thumbs):
+            photo = ImageTk.PhotoImage(thumb) if thumb else None
+            self._batch_photos.append(photo)
+            b = tk.Button(self.batch_frame, image=photo, text=os.path.basename(path) if not photo else "",
+                          relief="flat", bd=3, command=lambda p=path: self.load(p))
+            b.pack(side="left", padx=2)
+            self._batch_buttons.append((path, b))
+        self.quick_all_btn = ttk.Button(self.batch_frame, text=f"Quick save all ({len(paths)})",
+                                        command=self.quick_save_all)
+        self.quick_all_btn.pack(side="left", padx=(10, 0))
+        ttk.Button(self.batch_frame, text="Close", command=self._clear_batch).pack(side="left", padx=6)
+        self.batch_frame.pack(fill="x", before=self.preview)
+        self._highlight_batch()
+
+    def _highlight_batch(self):
+        for path, b in getattr(self, "_batch_buttons", []):
+            current = path == self.image_path
+            b.config(relief="solid" if current else "flat", bg="#2f7de1" if current else "#d9d9d9")
+
+    def _clear_batch(self):
+        self.batch, self._batch_photos, self._batch_buttons = [], [], []
+        for child in self.batch_frame.winfo_children():
+            child.destroy()
+        self.batch_frame.pack_forget()
+
+    def quick_save_all(self):
+        """Quick save every item in the strip with the current credit settings."""
+        if not self.batch:
+            return
+        s = self.current_settings()
+        save_video = self.save_as_video_var.get()
+        out_dir = self.quick_save_dir
+        sources = list(self.batch)
+        buttons = self.save_buttons + self.fetch_buttons + (self.quick_all_btn,)
+        self._set_busy(True, buttons)
+
+        def job(progress):
+            saved, failed = [], []
+            for n, src in enumerate(sources, 1):
+                progress(f"Saving {n} of {len(sources)}…")
+                try:
+                    ext = (".mp4" if save_video else ".gif") if is_motion_file(src) else None
+                    dest = quick_save_path(src, out_dir, ext)
+                    credit_file(src, dest, s)
+                    saved.append(dest)
+                except Exception as e:
+                    failed.append((os.path.basename(src), e))
+            return saved, failed
+
+        def done(result):
+            self._set_busy(False, buttons)
+            if isinstance(result, Exception):
+                result = ([], [("save", result)])
+            saved, failed = result
+            save_settings(s)
+            self.info.config(text=f"Saved {len(saved)} of {len(sources)} files")
+            if failed:
+                messagebox.showerror("Could not save", "\n".join(f"{name}: {e}" for name, e in failed))
+
+        self._background(job, done)
 
     def compose(self):
         s = self.current_settings()
@@ -705,88 +1060,30 @@ class App:
 
     def _save_image_to_path(self, path):
         ext = os.path.splitext(path)[1].lower()
-        try:
-            if ext == ".mp4":
-                if not (self.animation or self.video_path):
-                    messagebox.showerror("Could not save", "MP4 output is only for GIFs and videos.")
-                    return
-                self._save_motion_with_ffmpeg(path, to_gif=False)
-                return
-            if self.video_path and ext == ".gif":
-                self._save_motion_with_ffmpeg(path, to_gif=True)
-                return
-            if self.animation and ext in ANIMATED_EXTS:
-                self._save_animation_in_background(path)
-                return
-            out = self.compose()
-            if path.lower().endswith((".jpg", ".jpeg")):
-                out.save(path, quality=95, subsampling=0)
-            else:
-                out.save(path)
-        except Exception as e:
-            messagebox.showerror("Could not save", str(e))
+        if ext == ".mp4" and not (self.animation or self.video_path):
+            messagebox.showerror("Could not save", "MP4 output is only for GIFs and videos.")
             return
-        save_settings(self.current_settings())
-        self.info.config(text=f"Saved {os.path.basename(path)}")
-
-    def _save_animation_in_background(self, path):
-        """Save an animated GIF/WebP/PNG with Pillow, adding the bar to every frame."""
-        frames, durations, loop = self.animation
         s = self.current_settings()
+        src = self.image_path
+        if self.animation:
+            busy = f"Saving animation ({len(self.animation[0])} frames)…"
+        elif self.video_path or ext == ".mp4":
+            busy = f"Saving {'GIF' if ext == '.gif' else 'MP4'}…"
+        else:
+            busy = "Saving…"
+        self.info.config(text=busy)
+        self._set_busy(True)
 
-        def job():
-            out = render_animation(frames, s["name"], s["bar_pct"], s["text_pct"], s["font"], s["align"])
-            save_animation(out, durations, loop, path)
-
-        self._run_save_in_background(path, job, f"Saving animation ({len(frames)} frames)…",
-                                     f" ({len(frames)} frames)")
-
-    def _save_motion_with_ffmpeg(self, path, to_gif):
-        """Save a video (or GIF) with the credit bar using ffmpeg, as MP4 or GIF."""
-        s = self.current_settings()
-        first = self.compose()
-        bar = first.crop((0, self.image.height, first.width, first.height))
-        src = self.video_path or self.image_path
-        # Videos turned into GIFs get the same size/fps/length limits as downloads.
-        limit = bool(self.video_path) and to_gif
-
-        def job():
-            credit_motion(src, path, bar, to_gif, limit_gif=limit)
-
-        kind = "GIF" if to_gif else "MP4"
-        self._run_save_in_background(path, job, f"Saving {kind}…", "", settings=s)
-
-    def _run_save_in_background(self, path, job, busy_text, done_suffix, settings=None):
-        """Run a slow save off the UI thread; the UI thread polls for the result."""
-        s = settings or self.current_settings()
-        buttons = self.save_buttons + self.fetch_buttons
-        for b in buttons:
-            b.config(state="disabled")
-        self.info.config(text=busy_text)
-        box = []
-
-        def work():
-            try:
-                job()
-                box.append(None)
-            except Exception as e:
-                box.append(e)
-
-        def poll():
-            if not box:
-                self.root.after(100, poll)
-                return
-            for b in buttons:
-                b.config(state="normal")
-            if box[0] is not None:
+        def done(result):
+            self._set_busy(False)
+            if isinstance(result, Exception):
                 self.info.config(text="Save failed")
-                messagebox.showerror("Could not save", str(box[0]))
+                messagebox.showerror("Could not save", str(result))
                 return
             save_settings(s)
-            self.info.config(text=f"Saved {os.path.basename(path)}{done_suffix}")
+            self.info.config(text=f"Saved {os.path.basename(path)}")
 
-        threading.Thread(target=work, daemon=True).start()
-        self.root.after(100, poll)
+        self._background(lambda progress: credit_file(src, path, s), done)
 
     def on_close(self):
         save_settings(self.current_settings())

@@ -2,11 +2,22 @@
 rem Build a standalone dist\ImageCredit.exe (no Python needed to run it).
 cd /d "%~dp0"
 
+rem PyInstaller's temporary files go outside OneDrive: OneDrive locks new folders while
+rem syncing them, which makes the build fail with "Access is denied" when cleaning up.
+set "WORK=%TEMP%\image-credit-build"
+
+tasklist /FI "IMAGENAME eq ImageCredit.exe" 2>nul | find /I "ImageCredit.exe" >nul
+if not errorlevel 1 (
+    echo ImageCredit.exe is running. Close it first, then run this again.
+    goto :fail
+)
+
 py -3 -m pip install --upgrade pyinstaller -r requirements.txt
 if errorlevel 1 goto :fail
 
 py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name ImageCredit ^
-    --collect-binaries imageio_ffmpeg image_credit.py
+    --workpath "%WORK%\build" --specpath "%WORK%" --distpath "%~dp0dist" ^
+    --collect-binaries imageio_ffmpeg "%~dp0image_credit.py"
 if errorlevel 1 goto :fail
 
 echo.
