@@ -384,20 +384,42 @@ def media_stem(download_dir, handle, tweet_id, index):
     return os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}")
 
 
-def find_downloaded(download_dir, tweet_id, index, ext):
+CONVENTION_RE = re.compile(r"_\d{6,}_\d+$")  # <handle>_<post id>_<item number>
+
+
+def same_ext(a, b):
+    a, b = a.lower(), b.lower()
+    return a == b or {a, b} == {".jpg", ".jpeg"}
+
+
+def media_id(item):
+    """Twitter's name for the media file (e.g. 'HPSZtltbkAA2Qeu'), which is what a browser's
+    "Save image as" uses as the filename."""
+    stem = os.path.splitext(os.path.basename(item["url"].split("?")[0]))[0]
+    return stem if len(stem) >= 8 else None
+
+
+def find_downloaded(download_dir, tweet_id, index, ext, mid=None):
     """An earlier download of item `index` of a post, or None.
 
-    Matches on the post ID and item number, not the handle, so it still works if the artist renamed."""
-    suffix = f"_{tweet_id}_{index + 1}{ext}".lower()
+    Matches '<anything>_<post id>_<item number><ext>' (ignoring the handle, in case the artist
+    renamed), or '<media id><ext>' as saved from a browser."""
+    suffix = f"_{tweet_id}_{index + 1}".lower()
     try:
-        names = os.listdir(download_dir)
+        names = sorted(os.listdir(download_dir))
     except OSError:
         return None
-    for name in sorted(names):
+    by_media_id = None
+    for name in names:
         path = os.path.join(download_dir, name)
-        if name.lower().endswith(suffix) and os.path.isfile(path) and os.path.getsize(path) > 0:
+        stem, e = os.path.splitext(name)
+        if not same_ext(e, ext) or not os.path.isfile(path) or os.path.getsize(path) == 0:
+            continue
+        if stem.lower().endswith(suffix):
             return path
-    return None
+        if mid and stem == mid and by_media_id is None:
+            by_media_id = path
+    return by_media_id
 
 
 def file_hash(path):
@@ -413,11 +435,11 @@ def find_duplicate(path):
 
     Only files of the same size are hashed, so this stays fast in a big folder."""
     folder, size = os.path.dirname(path), os.path.getsize(path)
-    ext = os.path.splitext(path)[1].lower()
+    ext = os.path.splitext(path)[1]
     own_hash = None
     for name in sorted(os.listdir(folder)):
         other = os.path.join(folder, name)
-        if (os.path.splitext(name)[1].lower() != ext or not os.path.isfile(other)
+        if (not same_ext(os.path.splitext(name)[1], ext) or not os.path.isfile(other)
                 or os.path.normcase(os.path.abspath(other)) == os.path.normcase(os.path.abspath(path))
                 or os.path.getsize(other) != size):
             continue
@@ -427,21 +449,59 @@ def find_duplicate(path):
     return None
 
 
-def get_media_item(item, download_dir, handle, tweet_id, index, keep_video=False):
+def rename_credit_copies(old_path, new_path, credit_dir):
+    """Rename '<old name>_credit.*' in credit_dir to match a renamed download, so the next
+    quick save overwrites it instead of making a second copy."""
+    old_stem = os.path.splitext(os.path.basename(old_path))[0] + "_credit"
+    new_stem = os.path.splitext(os.path.basename(new_path))[0] + "_credit"
+    try:
+        names = os.listdir(credit_dir)
+    except OSError:
+        return
+    for name in names:
+        stem, ext = os.path.splitext(name)
+        target = os.path.join(credit_dir, new_stem + ext.lower())
+        if stem == old_stem and not os.path.exists(target):
+            try:
+                os.rename(os.path.join(credit_dir, name), target)
+            except OSError:
+                pass
+
+
+def get_media_item(item, download_dir, handle, tweet_id, index, keep_video=False, credit_dir=None):
     """Download a media item unless it's already in download_dir.
 
-    Returns (path, status): status is "new", "existing" (this post's item was downloaded before,
-    so nothing was downloaded) or "duplicate" (the download was identical to a file already
-    there, e.g. the same picture from a repost, so the new copy was deleted)."""
-    existing = find_downloaded(download_dir, tweet_id, index, media_ext(item, keep_video))
+    A copy found under another name (e.g. saved from a browser as '<media id>.jpg') is renamed to
+    '<handle>_<post id>_<n>.<ext>', and so is its credited copy in credit_dir (default: download_dir).
+
+    Returns (path, status): status is "new", "existing" (found without downloading), "renamed"
+    (found and renamed) or "duplicate" (the download was identical to another post's file,
+    e.g. a repost, so the new copy was deleted and that file is used)."""
+    ext = media_ext(item, keep_video)
+    stem = media_stem(download_dir, handle, tweet_id, index)
+    credit_dir = credit_dir or download_dir
+
+    def adopt(old, new):
+        try:
+            os.replace(old, new)
+        except OSError:
+            return old, "existing"  # e.g. the file is open elsewhere: use it as it is
+        rename_credit_copies(old, new, credit_dir)
+        return new, "renamed"
+
+    existing = find_downloaded(download_dir, tweet_id, index, ext, media_id(item))
     if existing:
-        return existing, "existing"
-    path = download_media_item(item, media_stem(download_dir, handle, tweet_id, index), keep_video)
+        if CONVENTION_RE.search(os.path.splitext(existing)[0]):
+            return existing, "existing"
+        return adopt(existing, stem + ext)
+    path = download_media_item(item, stem, keep_video)
     dup = find_duplicate(path)
-    if dup:
+    if not dup:
+        return path, "new"
+    if CONVENTION_RE.search(os.path.splitext(dup)[0]):  # belongs to another post: leave its name
         os.remove(path)
         return dup, "duplicate"
-    return path, "new"
+    return adopt(dup, path)  # same bytes, so replacing the new download is a rename of the old file
 
 
 def download_tweet_image(url, download_dir=DOWNLOAD_DIR, keep_video=False):
@@ -951,7 +1011,8 @@ class App:
 
             download_dir, keep_video = self.download_dir_var.get(), self.download_as_video_var.get()
             already = {i for i, item in enumerate(items)
-                       if find_downloaded(download_dir, tweet_id, i, media_ext(item, keep_video))}
+                       if find_downloaded(download_dir, tweet_id, i, media_ext(item, keep_video),
+                                          media_id(item))}
             MediaPicker(self.root, handle, items, quick_save,
                         lambda sel, qs: self._download_items(handle, tweet_id, items, sel, qs), cancelled,
                         already)
@@ -961,6 +1022,7 @@ class App:
     def _download_items(self, handle, tweet_id, items, indices, quick_save):
         download_dir = self.download_dir_var.get()
         keep_video = self.download_as_video_var.get()
+        credit_dir = self.quick_save_dir or download_dir
         self._set_busy(True, self.fetch_buttons)
 
         def job(progress):
@@ -969,7 +1031,8 @@ class App:
                 progress(f"Downloading {n} of {len(indices)} ({describe_item(items[i])})…"
                          if len(indices) > 1 else "Downloading…")
                 try:
-                    path, status = get_media_item(items[i], download_dir, handle, tweet_id, i, keep_video)
+                    path, status = get_media_item(items[i], download_dir, handle, tweet_id, i, keep_video,
+                                                  credit_dir)
                     thumb = file_thumbnail(path) if len(indices) > 1 else None
                     results.append((i, path, thumb, status))
                 except Exception as e:
@@ -989,7 +1052,7 @@ class App:
                 seen.add(os.path.normcase(path))
                 ok.append((path, thumb))
         failed = [(i, err) for i, err, _, _ in results if isinstance(err, Exception)]
-        skipped = sum(1 for *_, status in results if status in ("existing", "duplicate"))
+        skipped = sum(1 for *_, status in results if status in ("existing", "renamed", "duplicate"))
         if ok:
             self.name_var.set(f"X: @{handle}")
             if len(ok) > 1:
