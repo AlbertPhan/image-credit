@@ -6,6 +6,7 @@ percentage of the bar, so the credit looks the same at any resolution.
 Run:  python image_credit.py [optional_image_path_or_twitter_url]
 """
 
+import hashlib
 import io
 import json
 import os
@@ -347,17 +348,23 @@ def _download(url, path):
         shutil.copyfileobj(r, f)
 
 
+def media_ext(item, keep_video=False):
+    """The file extension a media item is saved with."""
+    kind = item["kind"]
+    if kind in ("gif", "video"):
+        return ".mp4" if keep_video else ".gif"
+    if kind == "gif_file":
+        return ".gif"
+    return os.path.splitext(item["url"].split("?")[0])[1].lower() or ".jpg"
+
+
 def download_media_item(item, stem, keep_video=False):
     """Download one media item to `stem` + extension and return the file path.
 
     GIFs and videos are converted to animated GIF files, or kept as MP4 with keep_video."""
     kind, media_url = item["kind"], item["url"]
-    if kind in ("gif", "video") and keep_video:
-        path = stem + ".mp4"
-        _download(media_url, path)
-        return path
-    if kind in ("gif", "video"):
-        path = stem + ".gif"
+    path = stem + media_ext(item, keep_video)
+    if kind in ("gif", "video") and not keep_video:
         tmp = stem + ".download.mp4"
         try:
             _download(media_url, tmp)
@@ -366,15 +373,8 @@ def download_media_item(item, stem, keep_video=False):
             if os.path.exists(tmp):
                 os.remove(tmp)
         return path
-    if kind == "gif_file":
-        path = stem + ".gif"
-        _download(media_url, path)
-        return path
-
     if "pbs.twimg.com/media/" in media_url and "name=" not in media_url:
         media_url += ("&" if "?" in media_url else "?") + "name=orig"
-    ext = os.path.splitext(media_url.split("?")[0])[1].lower() or ".jpg"
-    path = stem + ext
     _download(media_url, path)
     return path
 
@@ -382,6 +382,66 @@ def download_media_item(item, stem, keep_video=False):
 def media_stem(download_dir, handle, tweet_id, index):
     os.makedirs(download_dir, exist_ok=True)
     return os.path.join(download_dir, f"{handle}_{tweet_id}_{index + 1}")
+
+
+def find_downloaded(download_dir, tweet_id, index, ext):
+    """An earlier download of item `index` of a post, or None.
+
+    Matches on the post ID and item number, not the handle, so it still works if the artist renamed."""
+    suffix = f"_{tweet_id}_{index + 1}{ext}".lower()
+    try:
+        names = os.listdir(download_dir)
+    except OSError:
+        return None
+    for name in sorted(names):
+        path = os.path.join(download_dir, name)
+        if name.lower().endswith(suffix) and os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+    return None
+
+
+def file_hash(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_duplicate(path):
+    """Another file in the same folder with exactly the same contents as `path`, or None.
+
+    Only files of the same size are hashed, so this stays fast in a big folder."""
+    folder, size = os.path.dirname(path), os.path.getsize(path)
+    ext = os.path.splitext(path)[1].lower()
+    own_hash = None
+    for name in sorted(os.listdir(folder)):
+        other = os.path.join(folder, name)
+        if (os.path.splitext(name)[1].lower() != ext or not os.path.isfile(other)
+                or os.path.normcase(os.path.abspath(other)) == os.path.normcase(os.path.abspath(path))
+                or os.path.getsize(other) != size):
+            continue
+        own_hash = own_hash or file_hash(path)
+        if file_hash(other) == own_hash:
+            return other
+    return None
+
+
+def get_media_item(item, download_dir, handle, tweet_id, index, keep_video=False):
+    """Download a media item unless it's already in download_dir.
+
+    Returns (path, status): status is "new", "existing" (this post's item was downloaded before,
+    so nothing was downloaded) or "duplicate" (the download was identical to a file already
+    there, e.g. the same picture from a repost, so the new copy was deleted)."""
+    existing = find_downloaded(download_dir, tweet_id, index, media_ext(item, keep_video))
+    if existing:
+        return existing, "existing"
+    path = download_media_item(item, media_stem(download_dir, handle, tweet_id, index), keep_video)
+    dup = find_duplicate(path)
+    if dup:
+        os.remove(path)
+        return dup, "duplicate"
+    return path, "new"
 
 
 def download_tweet_image(url, download_dir=DOWNLOAD_DIR, keep_video=False):
@@ -397,7 +457,7 @@ def download_tweet_image(url, download_dir=DOWNLOAD_DIR, keep_video=False):
         raise RuntimeError(f"Post by @{handle} has no photos, GIFs or videos.")
     if index is None or not 0 <= index < len(items):
         index = 0
-    path = download_media_item(items[index], media_stem(download_dir, handle, tweet_id, index), keep_video)
+    path, _ = get_media_item(items[index], download_dir, handle, tweet_id, index, keep_video)
     return path, handle, len(items)
 
 
@@ -485,6 +545,7 @@ def save_settings(s):
 def quick_save_path(image_path, out_dir="", ext=None):
     """Path for a quick save: '<name>_credit.<ext>' in out_dir (or beside the image).
 
+    An existing file there is overwritten, so re-saving with new settings replaces the old copy.
     ext overrides the output extension (default: same as the source)."""
     base, src_ext = os.path.splitext(image_path)
     ext = ext or src_ext
@@ -494,12 +555,7 @@ def quick_save_path(image_path, out_dir="", ext=None):
     if ext.lower() not in IMAGE_EXTS + (".mp4",):
         ext = ".jpg"
 
-    path = base + "_credit" + ext.lower()
-    suffix = 2
-    while os.path.exists(path):
-        path = f"{base}_credit_{suffix}{ext.lower()}"
-        suffix += 1
-    return path
+    return base + "_credit" + ext.lower()
 
 
 class MediaPicker(tk.Toplevel):
@@ -507,7 +563,7 @@ class MediaPicker(tk.Toplevel):
 
     THUMB = 160
 
-    def __init__(self, parent, handle, items, quick_save, on_done, on_cancel):
+    def __init__(self, parent, handle, items, quick_save, on_done, on_cancel, already=()):
         super().__init__(parent)
         self.items, self.on_done, self.on_cancel = items, on_done, on_cancel
         self.title(f"@{handle}: {len(items)} items in this post")
@@ -529,6 +585,8 @@ class MediaPicker(tk.Toplevel):
             thumb.bind("<Button-1>", lambda e, v=var: (v.set(not v.get()), self._update_buttons()))
             ttk.Checkbutton(card, text=f"{i + 1}. {describe_item(item)}", variable=var,
                             command=self._update_buttons).pack(pady=(4, 0))
+            if i in already:
+                ttk.Label(card, text="Already downloaded", foreground="#2e7d32").pack()
             self.vars.append(var)
             self.thumb_labels.append(thumb)
 
@@ -617,6 +675,7 @@ class App:
         self.animation = None  # (frames, durations, loop) for animated GIF/WebP/PNG
         self.video_path = None  # set when the loaded file is a video
         self.batch = []  # files downloaded together from one post, shown as a strip
+        self.download_note = ""  # e.g. "already downloaded", shown after the next save
         self._batch_photos = []
         self._preview_job = None
         self._photo = None
@@ -802,6 +861,7 @@ class App:
         else:
             self._highlight_batch()
         frames = f", {len(animation[0])} frames" if animation else ", video" if is_video else ""
+        self.download_note = ""
         self.info.config(text=f"{os.path.basename(path)}  ({img.width}×{img.height}{frames})")
         self.schedule_preview()
         return True
@@ -889,8 +949,12 @@ class App:
                 self._set_busy(False, self.fetch_buttons)
                 self.info.config(text="Download cancelled")
 
+            download_dir, keep_video = self.download_dir_var.get(), self.download_as_video_var.get()
+            already = {i for i, item in enumerate(items)
+                       if find_downloaded(download_dir, tweet_id, i, media_ext(item, keep_video))}
             MediaPicker(self.root, handle, items, quick_save,
-                        lambda sel, qs: self._download_items(handle, tweet_id, items, sel, qs), cancelled)
+                        lambda sel, qs: self._download_items(handle, tweet_id, items, sel, qs), cancelled,
+                        already)
             return
         self._download_items(handle, tweet_id, items, chosen, quick_save)
 
@@ -905,12 +969,11 @@ class App:
                 progress(f"Downloading {n} of {len(indices)} ({describe_item(items[i])})…"
                          if len(indices) > 1 else "Downloading…")
                 try:
-                    path = download_media_item(items[i], media_stem(download_dir, handle, tweet_id, i),
-                                               keep_video)
+                    path, status = get_media_item(items[i], download_dir, handle, tweet_id, i, keep_video)
                     thumb = file_thumbnail(path) if len(indices) > 1 else None
-                    results.append((i, path, thumb))
+                    results.append((i, path, thumb, status))
                 except Exception as e:
-                    results.append((i, e, None))
+                    results.append((i, e, None, None))
             return results
 
         self._background(job, lambda results: self._downloads_done(handle, results, quick_save))
@@ -918,16 +981,27 @@ class App:
     def _downloads_done(self, handle, results, quick_save):
         self._set_busy(False, self.fetch_buttons)
         if isinstance(results, Exception):  # unexpected failure outside the per-item handling
-            results = [(0, results, None)]
-        ok = [(path, thumb) for _, path, thumb in results if not isinstance(path, Exception)]
-        failed = [(i, err) for i, err, _ in results if isinstance(err, Exception)]
+            results = [(0, results, None, None)]
+        ok, seen = [], set()
+        for _, path, thumb, _ in results:
+            # two items can resolve to the same file (identical pictures); show it once
+            if not isinstance(path, Exception) and os.path.normcase(path) not in seen:
+                seen.add(os.path.normcase(path))
+                ok.append((path, thumb))
+        failed = [(i, err) for i, err, _, _ in results if isinstance(err, Exception)]
+        skipped = sum(1 for *_, status in results if status in ("existing", "duplicate"))
         if ok:
             self.name_var.set(f"X: @{handle}")
             if len(ok) > 1:
                 self._show_batch([p for p, _ in ok], [t for _, t in ok])
             else:
                 self._clear_batch()
-            if self.load(ok[0][0]) and quick_save:
+            loaded = self.load(ok[0][0])
+            if loaded and skipped:
+                self.download_note = ("  (already downloaded, used the existing file)" if len(results) == 1
+                                      else f"  ({skipped} of {len(results)} already downloaded)")
+                self.info.config(text=self.info.cget("text") + self.download_note)
+            if loaded and quick_save:
                 if len(ok) > 1:
                     self.quick_save_all()
                 else:
@@ -1000,7 +1074,7 @@ class App:
                 result = ([], [("save", result)])
             saved, failed = result
             save_settings(s)
-            self.info.config(text=f"Saved {len(saved)} of {len(sources)} files")
+            self.info.config(text=f"Saved {len(saved)} of {len(sources)} files" + self.download_note)
             if failed:
                 messagebox.showerror("Could not save", "\n".join(f"{name}: {e}" for name, e in failed))
 
@@ -1081,7 +1155,7 @@ class App:
                 messagebox.showerror("Could not save", str(result))
                 return
             save_settings(s)
-            self.info.config(text=f"Saved {os.path.basename(path)}")
+            self.info.config(text=f"Saved {os.path.basename(path)}" + self.download_note)
 
         self._background(lambda progress: credit_file(src, path, s), done)
 
