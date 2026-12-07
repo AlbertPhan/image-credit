@@ -27,6 +27,17 @@ Two checkboxes control the MP4 options. Both are remembered in `settings.json`:
 
 Adjust the name, bar height, text size, font and alignment, and check the live preview. Click **Save as…** to choose an output path, or **Quick save** to save with `_credit` appended to the filename. By default Quick save puts the file beside the source image. Use **Quick save to → Change folder…** to send credited images to a separate folder, or **Same as image** to switch back. The **Open** buttons next to **Download to** and **Quick save to** open those folders in Explorer. If that filename already exists, Quick save overwrites it, so you can re-save after changing the settings. The original image is not changed. Your last settings are saved to `settings.json`.
 
+### Fandoms
+
+To sort art by fandom, make a **fandom** for each pair of download and quick save folders, e.g. "Casualties Unknown" → `Fanart\Casualties Unknown` and `Fanart\Streamer Art Slideshow\Casualties Unknown`. Art that doesn't belong to a fandom can have its own pair too, e.g. "Uncategorized" → `Fanart` and `Fanart\Streamer Art Slideshow`.
+
+- **New…** creates a fandom from the folders currently shown. While a fandom is selected, **Change folder…** and **Same as image** change that fandom's folders.
+- Picking a fandom in the dropdown switches both folders. **(No fandom)** leaves the folders as they are, so you can set them by hand.
+- **Rename…** and **Delete** affect only the list. Folders and files are never touched.
+- The app remembers the fandom you used for each artist, both when you download and when you quick save. The next time you fetch a post by that artist, it switches to that fandom before downloading. The status line then shows e.g. `Fandom: Casualties Unknown (remembered for @1SidedCircle)`. To move an artist to another fandom, pick it before quick saving, or before the next download.
+
+Credit settings (name, bar, text size, font, alignment) are shared by all fandoms.
+
 The app checks both system-wide and current-user Windows font folders for fonts listed in `CANDIDATE_FONTS` in `image_credit.py`.
 
 ## Build a standalone EXE

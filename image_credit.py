@@ -17,7 +17,7 @@ import sys
 import threading
 import tkinter as tk
 import urllib.request
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence, ImageTk
 
@@ -60,8 +60,13 @@ MIN_BAR_PX = 30      # bar never smaller than this, so tiny images stay legible
 MIN_FONT_PX = 8
 DEFAULTS = {"name": "", "bar_pct": 20, "text_pct": 60, "font": "Retro Gaming", "align": "center",
             "download_dir": DOWNLOAD_DIR, "quick_save_dir": "",
-            "download_as_video": False, "save_as_video": False}
+            "download_as_video": False, "save_as_video": False,
+            # Named folder pairs: [{"name", "download_dir", "quick_save_dir"}]
+            "fandoms": [], "fandom": "",
+            # Lower-case artist handle -> fandom name last used for them
+            "artist_fandoms": {}}
 SAME_AS_IMAGE = "Same folder as image"
+NO_FANDOM = "(No fandom)"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff")
 ANIMATED_EXTS = (".gif", ".webp", ".png")
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
@@ -753,6 +758,11 @@ class App:
         self.download_dir_var = tk.StringVar(value=s["download_dir"] or DOWNLOAD_DIR)
         self.quick_save_dir = s["quick_save_dir"]
         self.quick_save_label = tk.StringVar(value=self.quick_save_dir or SAME_AS_IMAGE)
+        self.fandoms = [dict(f) for f in s["fandoms"] if isinstance(f, dict) and f.get("name")]
+        self.artist_fandoms = dict(s["artist_fandoms"])
+        self.fandom_var = tk.StringVar(value=s["fandom"] if self._fandom(s["fandom"]) else NO_FANDOM)
+        self.post_handle = None  # artist of the post the loaded files came from
+        self._fandom_note = ""  # "Fandom: X (remembered for @h)" for the download in progress
         self.download_as_video_var = tk.BooleanVar(value=bool(s["download_as_video"]))
         self.save_as_video_var = tk.BooleanVar(value=bool(s["save_as_video"]))
 
@@ -783,10 +793,23 @@ class App:
         self.fetch_btn.pack(side="left")
         self.fetch_buttons = (paste_btn, paste_save_btn, self.fetch_btn)
 
+        fandom_row = ttk.Frame(root, padding=(6, 0, 6, 6))
+        fandom_row.pack(fill="x")
+        ttk.Label(fandom_row, text="Fandom:").pack(side="left")
+        self.fandom_box = ttk.Combobox(fandom_row, textvariable=self.fandom_var, state="readonly", width=30)
+        self.fandom_box.pack(side="left", padx=6)
+        self.fandom_box.bind("<<ComboboxSelected>>", lambda e: self.select_fandom(self.fandom_var.get()))
+        ttk.Button(fandom_row, text="New…", command=self.new_fandom).pack(side="left")
+        ttk.Button(fandom_row, text="Rename…", command=self.rename_fandom).pack(side="left", padx=6)
+        ttk.Button(fandom_row, text="Delete", command=self.delete_fandom).pack(side="left")
+        ttk.Label(fandom_row, text="Artists remember their fandom",
+                  foreground="#777777").pack(side="left", padx=10)
+        self._refresh_fandoms()
+
         dir_row = ttk.Frame(root, padding=(6, 0, 6, 6))
         dir_row.pack(fill="x")
         ttk.Label(dir_row, text="Download to:").pack(side="left")
-        ttk.Label(dir_row, textvariable=self.download_dir_var, foreground="#555555").pack(
+        ttk.Label(dir_row, textvariable=self.download_dir_var, foreground="#555555", width=1).pack(
             side="left", fill="x", expand=True, padx=6)
         ttk.Checkbutton(dir_row, text="Keep GIFs/videos as MP4", variable=self.download_as_video_var,
                         command=lambda: save_settings(self.current_settings())).pack(side="left", padx=(0, 6))
@@ -796,7 +819,7 @@ class App:
         qs_row = ttk.Frame(root, padding=(6, 0, 6, 6))
         qs_row.pack(fill="x")
         ttk.Label(qs_row, text="Quick save to:").pack(side="left")
-        ttk.Label(qs_row, textvariable=self.quick_save_label, foreground="#555555").pack(
+        ttk.Label(qs_row, textvariable=self.quick_save_label, foreground="#555555", width=1).pack(
             side="left", fill="x", expand=True, padx=6)
         ttk.Checkbutton(qs_row, text="Save GIFs/videos as MP4", variable=self.save_as_video_var,
                         command=lambda: save_settings(self.current_settings())).pack(side="left", padx=(0, 6))
@@ -854,7 +877,104 @@ class App:
                 "align": self.align_var.get(), "download_dir": self.download_dir_var.get(),
                 "quick_save_dir": self.quick_save_dir,
                 "download_as_video": self.download_as_video_var.get(),
-                "save_as_video": self.save_as_video_var.get()}
+                "save_as_video": self.save_as_video_var.get(),
+                "fandoms": self.fandoms,
+                "fandom": "" if self.fandom_var.get() == NO_FANDOM else self.fandom_var.get(),
+                "artist_fandoms": self.artist_fandoms}
+
+    # ------------------------------------------------------------ fandoms
+    def _fandom(self, name):
+        return next((f for f in self.fandoms if f["name"] == name), None)
+
+    def _refresh_fandoms(self):
+        self.fandom_box["values"] = [NO_FANDOM] + sorted((f["name"] for f in self.fandoms), key=str.lower)
+
+    def select_fandom(self, name):
+        """Switch to a fandom's download and quick save folders (NO_FANDOM keeps the current ones)."""
+        f = self._fandom(name)
+        self.fandom_var.set(name if f else NO_FANDOM)
+        if f:
+            self.download_dir_var.set(f["download_dir"] or DOWNLOAD_DIR)
+            self.quick_save_dir = f["quick_save_dir"]
+            self.quick_save_label.set(self.quick_save_dir or SAME_AS_IMAGE)
+        save_settings(self.current_settings())
+
+    def _ask_fandom_name(self, title, initial=""):
+        name = simpledialog.askstring(title, "Fandom name:", initialvalue=initial, parent=self.root)
+        name = (name or "").strip()
+        if not name:
+            return None
+        if name == NO_FANDOM or self._fandom(name):
+            messagebox.showerror(title, f'There is already a fandom called "{name}".')
+            return None
+        return name
+
+    def new_fandom(self):
+        """Create a fandom from the folders currently shown; then Change folder… edits it."""
+        name = self._ask_fandom_name("New fandom")
+        if not name:
+            return
+        self.fandoms.append({"name": name, "download_dir": self.download_dir_var.get(),
+                             "quick_save_dir": self.quick_save_dir})
+        self._refresh_fandoms()
+        self.select_fandom(name)
+        self.info.config(text=f'Created "{name}" with the current folders. Use Change folder… to set its own.')
+
+    def rename_fandom(self):
+        f = self._fandom(self.fandom_var.get())
+        if not f:
+            return
+        name = simpledialog.askstring("Rename fandom", "Fandom name:", initialvalue=f["name"], parent=self.root)
+        name = (name or "").strip()
+        if name == f["name"]:
+            return
+        if name and (name == NO_FANDOM or self._fandom(name)):
+            messagebox.showerror("Rename fandom", f'There is already a fandom called "{name}".')
+            return
+        if not name:
+            return
+        for handle, fandom in self.artist_fandoms.items():
+            if fandom == f["name"]:
+                self.artist_fandoms[handle] = name
+        f["name"] = name
+        self._refresh_fandoms()
+        self.select_fandom(name)
+
+    def delete_fandom(self):
+        f = self._fandom(self.fandom_var.get())
+        if not f:
+            return
+        artists = sum(1 for v in self.artist_fandoms.values() if v == f["name"])
+        if not messagebox.askyesno("Delete fandom",
+                                   f'Delete "{f["name"]}"? Its folders and files are not touched.'
+                                   + (f"\n\n{artists} artist(s) will no longer switch to it." if artists else ""),
+                                   parent=self.root):
+            return
+        self.fandoms.remove(f)
+        self.artist_fandoms = {h: v for h, v in self.artist_fandoms.items() if v != f["name"]}
+        self._refresh_fandoms()
+        self.select_fandom(NO_FANDOM)
+
+    def _update_fandom(self, key, value):
+        """Folder changes while a fandom is selected are saved to that fandom."""
+        f = self._fandom(self.fandom_var.get())
+        if f:
+            f[key] = value
+
+    def remember_artist(self, handle):
+        """Remember the selected fandom for this artist (nothing happens with no fandom)."""
+        if handle and self._fandom(self.fandom_var.get()):
+            self.artist_fandoms[handle.lower()] = self.fandom_var.get()
+            save_settings(self.current_settings())
+
+    def apply_artist_fandom(self, handle):
+        """Switch to the fandom remembered for this artist. Returns a status note, or ""."""
+        name = self.artist_fandoms.get((handle or "").lower())
+        if not self._fandom(name):
+            return ""
+        if name != self.fandom_var.get():
+            self.select_fandom(name)
+        return f"  · Fandom: {name} (remembered for @{handle})"
 
     def _ask_dir(self, title, current):
         path = filedialog.askdirectory(
@@ -866,6 +986,7 @@ class App:
         path = self._ask_dir("Choose download folder", self.download_dir_var.get())
         if path:
             self.download_dir_var.set(path)
+            self._update_fandom("download_dir", path)
             save_settings(self.current_settings())
 
     def _open_folder(self, path):
@@ -897,6 +1018,7 @@ class App:
     def set_quick_save_dir(self, path):
         self.quick_save_dir = path
         self.quick_save_label.set(path or SAME_AS_IMAGE)
+        self._update_fandom("quick_save_dir", path)
         save_settings(self.current_settings())
 
     def open_image(self):
@@ -906,6 +1028,7 @@ class App:
                        ("Images", " ".join("*" + e for e in IMAGE_EXTS)),
                        ("Videos", " ".join("*" + e for e in VIDEO_EXTS)), ("All files", "*.*")])
         if path:
+            self.post_handle = None
             self.load(path)
 
     def load(self, path):
@@ -993,6 +1116,7 @@ class App:
             messagebox.showerror("Could not download", str(result))
             return
         handle, items = result
+        self._fandom_note = self.apply_artist_fandom(handle)
         if not items:
             self._set_busy(False, self.fetch_buttons)
             self.info.config(text="Nothing to download")
@@ -1054,15 +1178,19 @@ class App:
         failed = [(i, err) for i, err, _, _ in results if isinstance(err, Exception)]
         skipped = sum(1 for *_, status in results if status in ("existing", "renamed", "duplicate"))
         if ok:
+            self.post_handle = handle
+            self.remember_artist(handle)
             self.name_var.set(f"X: @{handle}")
             if len(ok) > 1:
                 self._show_batch([p for p, _ in ok], [t for _, t in ok])
             else:
                 self._clear_batch()
             loaded = self.load(ok[0][0])
-            if loaded and skipped:
-                self.download_note = ("  (already downloaded, used the existing file)" if len(results) == 1
-                                      else f"  ({skipped} of {len(results)} already downloaded)")
+            if loaded:
+                if skipped:
+                    self.download_note = ("  (already downloaded, used the existing file)" if len(results) == 1
+                                          else f"  ({skipped} of {len(results)} already downloaded)")
+                self.download_note += self._fandom_note
                 self.info.config(text=self.info.cget("text") + self.download_note)
             if loaded and quick_save:
                 if len(ok) > 1:
@@ -1111,6 +1239,7 @@ class App:
         """Quick save every item in the strip with the current credit settings."""
         if not self.batch:
             return
+        self.remember_artist(self.post_handle)
         s = self.current_settings()
         save_video = self.save_as_video_var.get()
         out_dir = self.quick_save_dir
@@ -1187,6 +1316,7 @@ class App:
         except OSError as e:
             messagebox.showerror("Could not save", f"Quick save folder is not usable:\n{e}")
             return
+        self.remember_artist(self.post_handle)
         self._save_image_to_path(path)
 
     def _motion_ext(self):
