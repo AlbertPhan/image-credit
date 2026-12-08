@@ -17,7 +17,7 @@ if errorlevel 1 goto :fail
 
 py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name ImageCredit ^
     --workpath "%WORK%\build" --specpath "%WORK%" --distpath "%~dp0dist" ^
-    --collect-binaries imageio_ffmpeg "%~dp0image_credit.py"
+    --collect-binaries imageio_ffmpeg --hidden-import find_sources "%~dp0image_credit.py"
 if errorlevel 1 goto :fail
 
 echo.

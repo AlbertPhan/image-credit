@@ -38,6 +38,26 @@ To sort art by fandom, make a **fandom** for each pair of download and quick sav
 
 Credit settings (name, bar, text size, font, alignment) are shared by all fandoms.
 
+### Find original posts of older saves
+
+Art saved from a browser before using this app is usually named after Twitter's media ID, e.g. `HPSZtltbkAA2Qeu.jpg`. **Find original posts…** (top right) finds the posts those files came from, using your Twitter data archive.
+
+1. Request your archive: x.com → Settings → Your account → Download an archive of your data. It arrives as a `.zip`.
+2. Open **Find original posts…**, choose the `.zip` (or the folder you extracted it to) and your fan art folder, then click **Scan**.
+   - Folders listed under **Skip folders** are left alone (by default Reactions, References and Streamer Art Slideshow), and so are fandom quick save folders.
+   - The tool checks your own posts, reposts, posts you replied to or quoted, and posts you liked. Reposts and your own posts are matched straight from the archive. The others are looked up one by one, which can take a while for thousands of likes.
+   - Lookups are cached in `post_cache.json`, so **Stop** and **Scan** again resume quickly. Scanning stops early once every file is matched.
+3. Review the list. Untick anything you don't want, and double-click a row to open its post. Then click **Rename & credit selected**:
+   - Each file is renamed to `<handle>_<post id>_<n>.<ext>`.
+   - If its folder belongs to a fandom, a credited copy (`X: @handle`, with your current credit settings) is made in the fandom's quick save folder. An old credited copy is renamed instead.
+   - Files that already follow the naming convention but have no credited copy are listed too.
+   - Files in a folder without a fandom are only renamed. Add a fandom for that folder and scan again to credit them.
+4. Each run is logged in `source_logs/`. **Undo a previous run…** renames the files back and deletes the credited copies that run made.
+
+Matching is by filename only. Files with other names (from other sites, or renamed by hand) are skipped. **Save unmatched list…** saves a list of the media-ID files whose post wasn't found, e.g. because it was deleted, or wasn't liked or replied to.
+
+You can also run it on its own: `python find_sources.py`.
+
 The app checks both system-wide and current-user Windows font folders for fonts listed in `CANDIDATE_FONTS` in `image_credit.py`.
 
 ## Build a standalone EXE

@@ -769,6 +769,7 @@ class App:
         quick_btn = ttk.Button(top, text="Quick save", command=self.quick_save_image)
         quick_btn.pack(side="left")
         self.save_buttons = (save_as_btn, quick_btn)
+        ttk.Button(top, text="Find original posts…", command=self.open_source_finder).pack(side="right")
         self.info = ttk.Label(top, text="No image loaded")
         self.info.pack(side="left", padx=10)
 
@@ -1315,6 +1316,14 @@ class App:
             self.info.config(text=f"Saved {os.path.basename(path)}" + self.download_note)
 
         self._background(lambda progress: credit_file(src, path, s), done)
+
+    def open_source_finder(self):
+        import find_sources  # imported here: find_sources imports this module
+        win = getattr(self, "_source_finder", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        self._source_finder = find_sources.SourceFinder(self.root)
 
     def on_close(self):
         save_settings(self.current_settings())

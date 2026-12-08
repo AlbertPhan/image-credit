@@ -4,3 +4,6 @@ downloads/
 build/
 dist/
 *.spec
+post_cache.json
+find_sources.json
+source_logs/

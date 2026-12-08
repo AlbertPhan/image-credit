@@ -1,0 +1,727 @@
+"""Find the original Twitter/X posts of fan art saved before Image Credit existed.
+
+Files saved from a browser are named after Twitter's media ID (e.g. HPSZtltbkAA2Qeu.jpg). This
+tool reads your Twitter data archive (posts you liked, replied to, reposted or quoted), looks those
+posts up, and matches their media IDs to your files. Matched files are renamed to
+<handle>_<post id>_<n>.<ext> and get a credited copy in their fandom's quick save folder.
+
+Run it from Image Credit ("Find original posts…") or on its own: python find_sources.py
+"""
+
+import concurrent.futures
+import csv
+import json
+import os
+import queue
+import re
+import threading
+import time
+import tkinter as tk
+import urllib.error
+import webbrowser
+import zipfile
+from datetime import datetime
+from tkinter import filedialog, messagebox, ttk
+
+import image_credit as ic
+
+CACHE_FILE = os.path.join(ic.APP_DIR, "post_cache.json")
+CONFIG_FILE = os.path.join(ic.APP_DIR, "find_sources.json")
+LOG_DIR = os.path.join(ic.APP_DIR, "source_logs")
+DEFAULT_SKIP = "Reactions, References, Streamer Art Slideshow"
+LOOKUP_THREADS = 4
+
+MEDIA_ID_RE = re.compile(r"^([A-Za-z0-9_-]{15})(?: ?\(\d+\))?$")  # also "ID (1)" from repeat saves
+POST_ID_RE = re.compile(r"^(\d{15,20})$")
+NAMED_RE = re.compile(r"^(.+)_(\d{6,})_(\d+)$")  # <handle>_<post id>_<n>, as Image Credit names files
+STATUS_URL_RE = re.compile(r"(?:twitter|x)\.com/(?:\w+|i/web)/status(?:es)?/(\d+)")
+FILE_EXTS = ic.IMAGE_EXTS + ic.VIDEO_EXTS
+
+
+def post_url(handle, tweet_id):
+    return f"https://x.com/{handle or 'i/web'}/status/{tweet_id}"
+
+
+def media_id_from_url(url):
+    stem = os.path.splitext(os.path.basename((url or "").split("?")[0]))[0]
+    return stem if len(stem) >= 8 else None
+
+
+# ---------------------------------------------------------------- archive
+def _archive_files(path):
+    """Yield (name, text) for the data/*.js files of an archive .zip or extracted folder."""
+    if os.path.isfile(path):
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                if name.lower().endswith(".js"):
+                    yield name.replace("\\", "/"), z.read(name).decode("utf-8-sig")
+        return
+    for folder, _, names in os.walk(path):
+        for name in names:
+            if name.lower().endswith(".js"):
+                full = os.path.join(folder, name)
+                with open(full, encoding="utf-8-sig") as f:
+                    yield os.path.relpath(full, path).replace("\\", "/"), f.read()
+
+
+def _ytd_entries(text):
+    """'window.YTD.like.part0 = [ ... ]' -> the list."""
+    return json.loads(text[text.index("=") + 1:])
+
+
+def read_archive(path):
+    """Read a Twitter archive. Returns a dict:
+
+    username: the archive owner's handle
+    direct:   {post id: (handle, [(media id, index)])} known without looking anything up
+              (your own posts with media, and reposts, whose media the archive includes)
+    candidates: post IDs to look up, most likely first (replies, quotes, then likes)
+    counts:   how many likes / replies / reposts / quotes / own posts were found
+    """
+    username, likes, tweets = "", [], []
+    for name, text in _archive_files(path):
+        base = os.path.basename(name).lower()
+        if re.fullmatch(r"account(-part\d+)?\.js", base):
+            for e in _ytd_entries(text):
+                username = (e.get("account") or {}).get("username") or username
+        elif re.fullmatch(r"like(-part\d+)?\.js", base):
+            likes += [e["like"] for e in _ytd_entries(text) if "like" in e]
+        elif re.fullmatch(r"tweets?(-part\d+)?\.js", base):
+            tweets += [e["tweet"] for e in _ytd_entries(text) if "tweet" in e]
+    if not likes and not tweets:
+        raise ValueError("No like.js or tweets.js found. Choose the archive .zip, or the folder it "
+                         "was extracted to.")
+
+    direct, replies, quotes = {}, [], []
+    counts = {"likes": len(likes), "replies": 0, "reposts": 0, "quotes": 0, "own posts": 0}
+    for t in tweets:
+        text = t.get("full_text") or t.get("text") or ""
+        media = ((t.get("extended_entities") or {}).get("media")
+                 or (t.get("entities") or {}).get("media") or [])
+        rt = re.match(r"RT @(\w+):", text)
+        if rt:
+            counts["reposts"] += 1
+        for i, m in enumerate(media):
+            mid = media_id_from_url(m.get("media_url_https") or m.get("media_url"))
+            if not mid:
+                continue
+            source = m.get("source_status_id_str")
+            if source:  # media of a reposted (or embedded) post: belongs to that post
+                handle = rt.group(1) if rt else None
+                direct.setdefault(source, (handle, []))[1].append((mid, i))
+            elif not rt:
+                direct.setdefault(t["id_str"], (username, []))[1].append((mid, i))
+                counts["own posts"] += i == 0
+        if t.get("in_reply_to_status_id_str"):
+            replies.append(t["in_reply_to_status_id_str"])
+            counts["replies"] += 1
+        for u in (t.get("entities") or {}).get("urls", []):
+            q = STATUS_URL_RE.search(u.get("expanded_url") or "")
+            if q and not rt:
+                quotes.append(q.group(1))
+                counts["quotes"] += 1
+    # direct entries without a handle (rare) still need a lookup
+    for tid in [tid for tid, (h, _) in direct.items() if not h]:
+        del direct[tid]
+        replies.insert(0, tid)
+
+    seen, candidates = set(direct), []
+    for tid in replies + quotes + [str(lk.get("tweetId")) for lk in likes if lk.get("tweetId")]:
+        if tid not in seen:
+            seen.add(tid)
+            candidates.append(tid)
+    return {"username": username, "direct": direct, "candidates": candidates, "counts": counts}
+
+
+# ---------------------------------------------------------------- post lookup
+class RateLimited(Exception):
+    pass
+
+
+def lookup_post(tweet_id):
+    """{'h': handle, 'm': [[media id, index], ...]}, or {'gone': True} for deleted/private posts.
+
+    Raises on network trouble (not cached, so it's retried next time)."""
+    try:
+        t = ic._get_json(f"https://api.fxtwitter.com/status/{tweet_id}")["tweet"]
+        media = []
+        for i, m in enumerate((t.get("media") or {}).get("all", [])):
+            for url in (m.get("url"), m.get("thumbnail_url")):
+                mid = media_id_from_url(url) if url and "pbs.twimg.com" in url else None
+                if mid:
+                    media.append([mid, i])
+        return {"h": t["author"]["screen_name"], "m": media}
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            raise RateLimited() from e
+        if e.code in (401, 403, 404):
+            return {"gone": True}
+    except (KeyError, TypeError, ValueError):
+        pass
+    handle, items = ic.fetch_tweet_info(tweet_id)  # vxtwitter fallback; raises if both fail
+    media = []
+    for i, item in enumerate(items):
+        for url in (item["url"], item.get("thumb")):
+            mid = media_id_from_url(url) if url and "pbs.twimg.com" in url else None
+            if mid:
+                media.append([mid, i])
+    return {"h": handle, "m": media}
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- files and plans
+def norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def index_files(root, skip_names, skip_dirs):
+    """Walk the fan art folder. Returns (by_media_id, by_post_id, named, other_count)."""
+    skip_names = {n.strip().lower() for n in skip_names if n.strip()}
+    skip_dirs = [norm(d) for d in skip_dirs if d]
+    by_media, by_post, named, other = {}, {}, [], 0
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in skip_names
+                   and not any(norm(os.path.join(folder, d)) == s for s in skip_dirs)]
+        for name in names:
+            stem, ext = os.path.splitext(name)
+            if ext.lower() not in FILE_EXTS:
+                continue
+            path = os.path.join(folder, name)
+            if NAMED_RE.match(stem):
+                named.append(path)
+            elif MEDIA_ID_RE.match(stem):
+                by_media.setdefault(MEDIA_ID_RE.match(stem).group(1), []).append(path)
+            elif POST_ID_RE.match(stem):
+                by_post.setdefault(stem, []).append(path)
+            else:
+                other += 1
+    return by_media, by_post, named, other
+
+
+def fandom_quick_dir(path, fandoms):
+    folder = norm(os.path.dirname(path))
+    for f in fandoms:
+        if f.get("download_dir") and norm(f["download_dir"]) == folder:
+            return f.get("quick_save_dir") or os.path.dirname(path)
+    return None
+
+
+def _credit_copies(stem_path, quick_dir):
+    """Existing '<stem>_credit.*' files in quick_dir."""
+    want = os.path.splitext(os.path.basename(stem_path))[0] + "_credit"
+    try:
+        return [n for n in os.listdir(quick_dir) if os.path.splitext(n)[0] == want]
+    except OSError:
+        return []
+
+
+def plan_row(path, handle, tweet_id, index, fandoms, taken):
+    """What to do with one matched file. `taken` holds target paths already planned this run."""
+    folder, name = os.path.split(path)
+    ext = os.path.splitext(name)[1].lower()
+    new_path = os.path.join(folder, f"{handle}_{tweet_id}_{index + 1}{ext}")
+    row = {"path": path, "new_path": new_path, "handle": handle, "tweet_id": tweet_id,
+           "url": post_url(handle, tweet_id), "use": True, "problem": ""}
+    if norm(new_path) != norm(path) and (os.path.exists(new_path) or norm(new_path) in taken):
+        row.update(use=False, problem=f"{os.path.basename(new_path)} already exists (duplicate?)")
+    taken.add(norm(new_path))
+
+    quick_dir = fandom_quick_dir(path, fandoms)
+    row["quick_dir"] = quick_dir
+    if not quick_dir:
+        row["credit"] = "none: no fandom for this folder"
+    elif _credit_copies(path, quick_dir) and norm(new_path) != norm(path):
+        row["credit"] = "rename existing credited copy"
+    elif _credit_copies(new_path, quick_dir):
+        row["credit"] = "already credited"
+    else:
+        row["credit"] = "create credited copy"
+    return row
+
+
+def apply_row(row, settings, log):
+    """Rename the file and its credited copy, or create the credited copy. Appends to log."""
+    path, new_path, quick_dir = row["path"], row["new_path"], row["quick_dir"]
+    if norm(path) != norm(new_path):
+        if os.path.exists(new_path):
+            raise FileExistsError(f"{os.path.basename(new_path)} already exists")
+        os.rename(path, new_path)
+        log.writerow(["rename", path, new_path])
+        if quick_dir:
+            old_copies = _credit_copies(path, quick_dir)
+            ic.rename_credit_copies(path, new_path, quick_dir)
+            for n in old_copies:
+                new_name = (os.path.splitext(os.path.basename(new_path))[0] + "_credit"
+                            + os.path.splitext(n)[1].lower())
+                if os.path.exists(os.path.join(quick_dir, new_name)):
+                    log.writerow(["rename", os.path.join(quick_dir, n), os.path.join(quick_dir, new_name)])
+    if row["credit"] == "create credited copy" and quick_dir:
+        ext = None
+        if ic.is_motion_file(new_path):
+            ext = ".mp4" if settings.get("save_as_video") else ".gif"
+        dest = ic.quick_save_path(new_path, quick_dir, ext)
+        if os.path.exists(dest):
+            return
+        ic.credit_file(new_path, dest, dict(settings, name=f"X: @{row['handle']}"))
+        log.writerow(["credit", "", dest])
+
+
+def undo_log(log_path):
+    """Reverse a run: rename files back and delete credited copies it created. Returns (done, failed)."""
+    with open(log_path, newline="", encoding="utf-8") as f:
+        entries = list(csv.reader(f))
+    done, failed = 0, []
+    for action, src, dest in reversed(entries[1:]):
+        try:
+            if action == "rename":
+                if os.path.exists(src):
+                    raise FileExistsError(f"{os.path.basename(src)} exists again")
+                os.rename(dest, src)
+            elif action == "credit" and os.path.exists(dest):
+                os.remove(dest)
+            done += 1
+        except OSError as e:
+            failed.append(f"{os.path.basename(dest)}: {e}")
+    return done, failed
+
+
+# ---------------------------------------------------------------- scanning
+class Scan:
+    """Runs in a background thread; reports through a queue of (event, data)."""
+
+    def __init__(self, archive, root, skip, fandoms, events):
+        self.archive, self.root, self.skip, self.fandoms = archive, root, skip, fandoms
+        self.events, self.stop = events, threading.Event()
+
+    def emit(self, *event):
+        self.events.put(event)
+
+    def run(self):
+        try:
+            self._run()
+        except Exception as e:  # report instead of dying silently in the thread
+            self.emit("error", e)
+
+    def _run(self):
+        self.emit("status", "Looking through your fan art folder…")
+        skip_dirs = [f.get("quick_save_dir") for f in self.fandoms]
+        by_media, by_post, named, other = index_files(self.root, self.skip.split(","), skip_dirs)
+        self.emit("status", "Reading your Twitter archive…")
+        arc = read_archive(self.archive)
+        cache = load_json(CACHE_FILE, {})
+        taken, matched = set(), set()
+
+        def match_post(tid, handle, media):
+            for mid, i in media:
+                for path in by_media.get(mid, []):
+                    if norm(path) not in matched:
+                        matched.add(norm(path))
+                        self.emit("row", plan_row(path, handle, tid, i, self.fandoms, taken))
+
+        for tid, (handle, media) in arc["direct"].items():
+            match_post(tid, handle, media)
+
+        # files already named <handle>_<post id>_<n> that have no credited copy yet
+        for path in named:
+            handle, tid, n = NAMED_RE.match(os.path.splitext(os.path.basename(path))[0]).groups()
+            row = plan_row(path, handle, tid, int(n) - 1, self.fandoms, taken)
+            if row["credit"] == "create credited copy":
+                self.emit("row", row)
+
+        def unmatched():
+            return sum(1 for paths in by_media.values() for p in paths if norm(p) not in matched)
+
+        def needed(tid):  # keep looking up while some file is still unmatched
+            return unmatched() or any(norm(p) not in matched for p in by_post.get(tid, []))
+
+        todo = list(by_post) + [t for t in arc["candidates"] if t not in by_post]
+        looked_up = 0
+        pending = [t for t in todo if t not in cache]
+        for tid in todo:  # cached posts first: instant
+            if tid in cache:
+                self._use(tid, cache[tid], by_post, match_post, taken)
+        total = len(pending)
+        save_at = time.time() + 10
+        with concurrent.futures.ThreadPoolExecutor(LOOKUP_THREADS) as pool:
+            it = iter(pending)
+            running = {}
+            while True:
+                while not self.stop.is_set() and len(running) < LOOKUP_THREADS * 2:
+                    tid = next(it, None)
+                    if tid is None or not needed(tid):
+                        break
+                    running[pool.submit(self._lookup, tid)] = tid
+                if not running:
+                    break
+                finished, _ = concurrent.futures.wait(running, return_when="FIRST_COMPLETED")
+                for fut in finished:
+                    tid = running.pop(fut)
+                    looked_up += 1
+                    try:
+                        info = fut.result()
+                    except Exception:
+                        continue  # network trouble: not cached, tried again next scan
+                    cache[tid] = info
+                    self._use(tid, info, by_post, match_post, taken)
+                self.emit("status", f"Checked {looked_up:,} of {total:,} posts · "
+                                    f"{len(matched):,} files matched, {unmatched():,} to go"
+                          + (" · stopping…" if self.stop.is_set() else ""))
+                if time.time() > save_at:
+                    save_json(CACHE_FILE, cache)
+                    save_at = time.time() + 10
+        save_json(CACHE_FILE, cache)
+
+        left = sorted(p for paths in by_media.values() for p in paths if norm(p) not in matched)
+        left += sorted(p for tid, paths in by_post.items() for p in paths if norm(p) not in matched)
+        self.emit("done", {"unmatched": left, "other": other, "counts": arc["counts"],
+                           "username": arc["username"], "stopped": self.stop.is_set(),
+                           "not_checked": total - looked_up})
+
+    def _lookup(self, tid):
+        for attempt in range(5):
+            if self.stop.is_set():
+                raise RuntimeError("stopped")
+            try:
+                return lookup_post(tid)
+            except RateLimited:
+                self.emit("status", "Twitter lookups are being rate limited; waiting a minute…")
+                time.sleep(60)
+        raise RuntimeError("rate limited")
+
+    def _use(self, tid, info, by_post, match_post, taken):
+        if info.get("gone"):
+            return
+        match_post(tid, info["h"], info["m"])
+        for path in by_post.get(tid, []):  # file named after the post itself
+            row = plan_row(path, info["h"], tid, 0, self.fandoms, taken)
+            if len({i for _, i in info["m"]}) > 1:
+                row.update(use=False, problem="post has several images; check which one this is")
+            self.emit("row", row)
+
+
+# ---------------------------------------------------------------- window
+class SourceFinder(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Find original posts")
+        self.geometry("1100x650")
+        self.minsize(700, 400)
+        self.rows, self.unmatched, self.scan = {}, [], None
+        self.events = queue.Queue()
+        self.settings = ic.load_settings()
+        cfg = load_json(CONFIG_FILE, {})
+        fandom_dirs = sorted((f["download_dir"] for f in self.settings.get("fandoms", [])
+                              if f.get("download_dir")), key=len)
+        self.archive_var = tk.StringVar(value=cfg.get("archive", ""))
+        self.root_var = tk.StringVar(value=cfg.get("root") or (fandom_dirs[0] if fandom_dirs
+                                                               else self.settings["download_dir"]))
+        self.skip_var = tk.StringVar(value=cfg.get("skip", DEFAULT_SKIP))
+
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="Twitter archive:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.archive_var).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(top, text="Choose .zip…", command=self.choose_zip).grid(row=0, column=2)
+        ttk.Button(top, text="Choose folder…", command=self.choose_archive_dir).grid(row=0, column=3, padx=(6, 0))
+        ttk.Label(top, text="Fan art folder:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(top, textvariable=self.root_var).grid(row=1, column=1, sticky="ew", padx=6)
+        ttk.Button(top, text="Change…", command=self.choose_root).grid(row=1, column=2)
+        ttk.Label(top, text="Skip folders:").grid(row=2, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.skip_var).grid(row=2, column=1, sticky="ew", padx=6)
+        ttk.Label(top, text="comma-separated; fandom quick save folders are always skipped",
+                  foreground="#777777").grid(row=2, column=2, columnspan=2, sticky="w")
+
+        run = ttk.Frame(self, padding=(8, 0, 8, 6))
+        run.pack(fill="x")
+        self.scan_btn = ttk.Button(run, text="Scan", command=self.start_scan)
+        self.scan_btn.pack(side="left")
+        self.stop_btn = ttk.Button(run, text="Stop", command=self.stop_scan, state="disabled")
+        self.stop_btn.pack(side="left", padx=6)
+        self.status = ttk.Label(run, text="Choose your archive, then click Scan. Post lookups are "
+                                          "cached, so a stopped scan resumes quickly.")
+        self.status.pack(side="left", padx=6)
+
+        mid = ttk.Frame(self, padding=(8, 0))
+        mid.pack(fill="both", expand=True)
+        cols = ("use", "file", "new", "artist", "credit")
+        self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
+        for col, label, width, stretch in (("use", "✓", 30, False), ("file", "File", 260, True),
+                                           ("new", "New name", 300, True), ("artist", "Artist", 120, False),
+                                           ("credit", "Credited copy", 260, True)):
+            self.tree.heading(col, text=label)
+            self.tree.column(col, width=width, stretch=stretch, anchor="center" if col == "use" else "w")
+        self.tree.tag_configure("off", foreground="#999999")
+        self.tree.tag_configure("problem", foreground="#b00020")
+        self.tree.tag_configure("done", foreground="#2e7d32")
+        sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Button-1>", self._click)
+        self.tree.bind("<space>", lambda e: self._toggle(self.tree.selection()))
+        self.tree.bind("<Double-1>", self._open_post)
+
+        bottom = ttk.Frame(self, padding=8)
+        bottom.pack(fill="x")
+        ttk.Button(bottom, text="Select all", command=lambda: self._set_all(True)).pack(side="left")
+        ttk.Button(bottom, text="Select none", command=lambda: self._set_all(False)).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Open post", command=self._open_post).pack(side="left")
+        self.unmatched_btn = ttk.Button(bottom, text="Save unmatched list…", command=self.save_unmatched,
+                                        state="disabled")
+        self.unmatched_btn.pack(side="left", padx=6)
+        ttk.Button(bottom, text="Undo a previous run…", command=self.undo).pack(side="left")
+        self.apply_btn = ttk.Button(bottom, text="Rename & credit selected (0)", command=self.apply)
+        self.apply_btn.pack(side="right")
+        ttk.Label(bottom, text="Double-click a row to open its post.", foreground="#777777").pack(
+            side="right", padx=10)
+
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.after(100, self._poll)
+
+    # ------------------------------------------------------------ inputs
+    def _save_config(self):
+        try:
+            save_json(CONFIG_FILE, {"archive": self.archive_var.get(), "root": self.root_var.get(),
+                                    "skip": self.skip_var.get()})
+        except OSError:
+            pass
+
+    def choose_zip(self):
+        path = filedialog.askopenfilename(parent=self, title="Choose your Twitter archive",
+                                          filetypes=[("Twitter archive", "*.zip"), ("All files", "*.*")])
+        if path:
+            self.archive_var.set(os.path.normpath(path))
+
+    def choose_archive_dir(self):
+        path = filedialog.askdirectory(parent=self, title="Choose the extracted archive folder")
+        if path:
+            self.archive_var.set(os.path.normpath(path))
+
+    def choose_root(self):
+        path = filedialog.askdirectory(parent=self, title="Choose your fan art folder",
+                                       initialdir=self.root_var.get() or None)
+        if path:
+            self.root_var.set(os.path.normpath(path))
+
+    # ------------------------------------------------------------ scanning
+    def start_scan(self):
+        archive, root = self.archive_var.get().strip(), self.root_var.get().strip()
+        if not os.path.exists(archive):
+            messagebox.showerror("No archive", "Choose your Twitter archive (.zip or extracted folder).",
+                                 parent=self)
+            return
+        if not os.path.isdir(root):
+            messagebox.showerror("No folder", "Choose your fan art folder.", parent=self)
+            return
+        self._save_config()
+        self.tree.delete(*self.tree.get_children())
+        self.rows, self.unmatched = {}, []
+        self.unmatched_btn.config(state="disabled")
+        self.scan_btn.config(state="disabled")
+        self.apply_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.settings = ic.load_settings()  # pick up fandoms changed in the main window
+        self.scan = Scan(archive, root, self.skip_var.get(), self.settings.get("fandoms", []), self.events)
+        threading.Thread(target=self.scan.run, daemon=True).start()
+
+    def stop_scan(self):
+        if self.scan:
+            self.scan.stop.set()
+            self.status.config(text="Stopping after the current lookups…")
+
+    def _poll(self):
+        try:
+            while True:
+                event, data = self.events.get_nowait()
+                getattr(self, "_on_" + event)(data)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(100, self._poll)
+
+    def _on_status(self, text):
+        self.status.config(text=text)
+
+    def _on_row(self, row):
+        root = self.root_var.get()
+        iid = self.tree.insert("", "end", values=(
+            "☑" if row["use"] else "☐", os.path.relpath(row["path"], root),
+            "(name is fine)" if norm(row["new_path"]) == norm(row["path"]) else os.path.basename(row["new_path"]),
+            "@" + row["handle"], row["problem"] or row["credit"]))
+        self.rows[iid] = row
+        self._style(iid)
+        self._update_apply()
+
+    def _on_error(self, e):
+        self._scan_finished()
+        self.status.config(text="Scan failed")
+        messagebox.showerror("Scan failed", str(e), parent=self)
+
+    def _on_done(self, r):
+        self._scan_finished()
+        self.unmatched = r["unmatched"]
+        c = r["counts"]
+        found = (f"Archive @{r['username']}: {c['likes']:,} likes, {c['replies']:,} replies, "
+                 f"{c['reposts']:,} reposts, {c['quotes']:,} quotes")
+        tail = (f" · stopped with {r['not_checked']:,} posts not checked yet (Scan resumes)"
+                if r["stopped"] and r["not_checked"] else "")
+        self.status.config(text=f"{found} · {len(self.rows):,} files to update, "
+                                f"{len(self.unmatched):,} not found, "
+                                f"{r['other']:,} with other names skipped{tail}")
+        self.unmatched_btn.config(state="normal" if self.unmatched else "disabled")
+
+    def _scan_finished(self):
+        self.scan_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        self._update_apply()
+
+    # ------------------------------------------------------------ rows
+    def _style(self, iid):
+        row = self.rows[iid]
+        tag = "done" if row.get("done") else "problem" if row["problem"] else "" if row["use"] else "off"
+        self.tree.item(iid, tags=(tag,) if tag else ())
+        self.tree.set(iid, "use", "✔" if row.get("done") else "☑" if row["use"] else "☐")
+
+    def _toggle(self, iids):
+        for iid in iids:
+            row = self.rows.get(iid)
+            if row and not row.get("done"):
+                row["use"] = not row["use"]
+                self._style(iid)
+        self._update_apply()
+
+    def _click(self, e):
+        if self.tree.identify_column(e.x) == "#1" and self.tree.identify_row(e.y):
+            self._toggle([self.tree.identify_row(e.y)])
+            return "break"
+
+    def _set_all(self, value):
+        for iid, row in self.rows.items():
+            if not row.get("done"):
+                row["use"] = value
+                self._style(iid)
+        self._update_apply()
+
+    def _selected_rows(self):
+        return [(iid, r) for iid, r in self.rows.items() if r["use"] and not r.get("done")]
+
+    def _update_apply(self):
+        n = len(self._selected_rows())
+        busy = self.scan_btn["state"] == "disabled"
+        self.apply_btn.config(text=f"Rename & credit selected ({n:,})",
+                              state="normal" if n and not busy else "disabled")
+
+    def _open_post(self, e=None):
+        iid = self.tree.identify_row(e.y) if e else (self.tree.selection() or [None])[0]
+        if iid in self.rows:
+            webbrowser.open(self.rows[iid]["url"])
+
+    # ------------------------------------------------------------ apply / undo
+    def apply(self):
+        chosen = self._selected_rows()
+        if not chosen or not messagebox.askyesno(
+                "Rename & credit", f"Rename {len(chosen):,} file(s) and create their credited copies?\n\n"
+                                   "A log is kept, so you can undo this run later.", parent=self):
+            return
+        os.makedirs(LOG_DIR, exist_ok=True)
+        log_path = os.path.join(LOG_DIR, datetime.now().strftime("find_sources_%Y%m%d_%H%M%S.csv"))
+        settings = ic.load_settings()
+        self.scan_btn.config(state="disabled")
+        self.apply_btn.config(state="disabled")
+        results = queue.Queue()
+
+        def work():
+            with open(log_path, "w", newline="", encoding="utf-8") as f:
+                log = csv.writer(f)
+                log.writerow(["action", "from", "to"])
+                for n, (iid, row) in enumerate(chosen, 1):
+                    try:
+                        apply_row(row, settings, log)
+                        f.flush()
+                        results.put((iid, None, n))
+                    except Exception as e:
+                        results.put((iid, e, n))
+            results.put(None)
+
+        failed = []
+
+        def poll():
+            try:
+                while True:
+                    item = results.get_nowait()
+                    if item is None:
+                        self.scan_btn.config(state="normal")
+                        self._update_apply()
+                        self.status.config(text=f"Updated {len(chosen) - len(failed):,} file(s). "
+                                                f"Log: {log_path}")
+                        if failed:
+                            messagebox.showerror("Some files failed", "\n".join(failed[:30]), parent=self)
+                        return
+                    iid, err, n = item
+                    row = self.rows[iid]
+                    if err:
+                        failed.append(f"{os.path.basename(row['path'])}: {err}")
+                        row["problem"] = str(err)
+                        self.tree.set(iid, "credit", str(err))
+                    else:
+                        row["done"] = True
+                    self._style(iid)
+                    self.status.config(text=f"Updating {n:,} of {len(chosen):,}…")
+            except queue.Empty:
+                pass
+            self.after(100, poll)
+
+        threading.Thread(target=work, daemon=True).start()
+        poll()
+
+    def undo(self):
+        path = filedialog.askopenfilename(parent=self, title="Choose a run to undo", initialdir=LOG_DIR,
+                                          filetypes=[("Find sources log", "*.csv")])
+        if not path or not messagebox.askyesno(
+                "Undo", "Rename those files back and delete the credited copies that run created?",
+                parent=self):
+            return
+        done, failed = undo_log(path)
+        self.status.config(text=f"Undid {done:,} change(s). Scan again to refresh the list.")
+        if failed:
+            messagebox.showerror("Some changes could not be undone", "\n".join(failed[:30]), parent=self)
+
+    def save_unmatched(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Save unmatched list",
+                                            defaultextension=".txt", initialfile="unmatched_fanart.txt",
+                                            filetypes=[("Text", "*.txt")])
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(self.unmatched) + "\n")
+
+    def close(self):
+        if self.scan:
+            self.scan.stop.set()
+        self.destroy()
+
+
+def main():
+    root = tk.Tk()
+    root.withdraw()
+    win = SourceFinder(root)
+    win.protocol("WM_DELETE_WINDOW", lambda: (win.close(), root.destroy()))
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
