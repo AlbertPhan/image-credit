@@ -62,9 +62,7 @@ DEFAULTS = {"name": "", "bar_pct": 20, "text_pct": 60, "font": "Retro Gaming", "
             "download_dir": DOWNLOAD_DIR, "quick_save_dir": "",
             "download_as_video": False, "save_as_video": False,
             # Named folder pairs: [{"name", "download_dir", "quick_save_dir"}]
-            "fandoms": [], "fandom": "",
-            # Lower-case artist handle -> fandom name last used for them
-            "artist_fandoms": {}}
+            "fandoms": [], "fandom": ""}
 SAME_AS_IMAGE = "Same folder as image"
 NO_FANDOM = "(No fandom)"
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff")
@@ -759,10 +757,7 @@ class App:
         self.quick_save_dir = s["quick_save_dir"]
         self.quick_save_label = tk.StringVar(value=self.quick_save_dir or SAME_AS_IMAGE)
         self.fandoms = [dict(f) for f in s["fandoms"] if isinstance(f, dict) and f.get("name")]
-        self.artist_fandoms = dict(s["artist_fandoms"])
         self.fandom_var = tk.StringVar(value=s["fandom"] if self._fandom(s["fandom"]) else NO_FANDOM)
-        self.post_handle = None  # artist of the post the loaded files came from
-        self._fandom_note = ""  # "Fandom: X (remembered for @h)" for the download in progress
         self.download_as_video_var = tk.BooleanVar(value=bool(s["download_as_video"]))
         self.save_as_video_var = tk.BooleanVar(value=bool(s["save_as_video"]))
 
@@ -802,8 +797,6 @@ class App:
         ttk.Button(fandom_row, text="New…", command=self.new_fandom).pack(side="left")
         ttk.Button(fandom_row, text="Rename…", command=self.rename_fandom).pack(side="left", padx=6)
         ttk.Button(fandom_row, text="Delete", command=self.delete_fandom).pack(side="left")
-        ttk.Label(fandom_row, text="Artists remember their fandom",
-                  foreground="#777777").pack(side="left", padx=10)
         self._refresh_fandoms()
 
         dir_row = ttk.Frame(root, padding=(6, 0, 6, 6))
@@ -879,8 +872,7 @@ class App:
                 "download_as_video": self.download_as_video_var.get(),
                 "save_as_video": self.save_as_video_var.get(),
                 "fandoms": self.fandoms,
-                "fandom": "" if self.fandom_var.get() == NO_FANDOM else self.fandom_var.get(),
-                "artist_fandoms": self.artist_fandoms}
+                "fandom": "" if self.fandom_var.get() == NO_FANDOM else self.fandom_var.get()}
 
     # ------------------------------------------------------------ fandoms
     def _fandom(self, name):
@@ -933,9 +925,6 @@ class App:
             return
         if not name:
             return
-        for handle, fandom in self.artist_fandoms.items():
-            if fandom == f["name"]:
-                self.artist_fandoms[handle] = name
         f["name"] = name
         self._refresh_fandoms()
         self.select_fandom(name)
@@ -944,14 +933,11 @@ class App:
         f = self._fandom(self.fandom_var.get())
         if not f:
             return
-        artists = sum(1 for v in self.artist_fandoms.values() if v == f["name"])
         if not messagebox.askyesno("Delete fandom",
-                                   f'Delete "{f["name"]}"? Its folders and files are not touched.'
-                                   + (f"\n\n{artists} artist(s) will no longer switch to it." if artists else ""),
+                                   f'Delete "{f["name"]}"? Its folders and files are not touched.',
                                    parent=self.root):
             return
         self.fandoms.remove(f)
-        self.artist_fandoms = {h: v for h, v in self.artist_fandoms.items() if v != f["name"]}
         self._refresh_fandoms()
         self.select_fandom(NO_FANDOM)
 
@@ -960,21 +946,6 @@ class App:
         f = self._fandom(self.fandom_var.get())
         if f:
             f[key] = value
-
-    def remember_artist(self, handle):
-        """Remember the selected fandom for this artist (nothing happens with no fandom)."""
-        if handle and self._fandom(self.fandom_var.get()):
-            self.artist_fandoms[handle.lower()] = self.fandom_var.get()
-            save_settings(self.current_settings())
-
-    def apply_artist_fandom(self, handle):
-        """Switch to the fandom remembered for this artist. Returns a status note, or ""."""
-        name = self.artist_fandoms.get((handle or "").lower())
-        if not self._fandom(name):
-            return ""
-        if name != self.fandom_var.get():
-            self.select_fandom(name)
-        return f"  · Fandom: {name} (remembered for @{handle})"
 
     def _ask_dir(self, title, current):
         path = filedialog.askdirectory(
@@ -1028,7 +999,6 @@ class App:
                        ("Images", " ".join("*" + e for e in IMAGE_EXTS)),
                        ("Videos", " ".join("*" + e for e in VIDEO_EXTS)), ("All files", "*.*")])
         if path:
-            self.post_handle = None
             self.load(path)
 
     def load(self, path):
@@ -1116,7 +1086,6 @@ class App:
             messagebox.showerror("Could not download", str(result))
             return
         handle, items = result
-        self._fandom_note = self.apply_artist_fandom(handle)
         if not items:
             self._set_busy(False, self.fetch_buttons)
             self.info.config(text="Nothing to download")
@@ -1178,8 +1147,6 @@ class App:
         failed = [(i, err) for i, err, _, _ in results if isinstance(err, Exception)]
         skipped = sum(1 for *_, status in results if status in ("existing", "renamed", "duplicate"))
         if ok:
-            self.post_handle = handle
-            self.remember_artist(handle)
             self.name_var.set(f"X: @{handle}")
             if len(ok) > 1:
                 self._show_batch([p for p, _ in ok], [t for _, t in ok])
@@ -1190,7 +1157,6 @@ class App:
                 if skipped:
                     self.download_note = ("  (already downloaded, used the existing file)" if len(results) == 1
                                           else f"  ({skipped} of {len(results)} already downloaded)")
-                self.download_note += self._fandom_note
                 self.info.config(text=self.info.cget("text") + self.download_note)
             if loaded and quick_save:
                 if len(ok) > 1:
@@ -1239,7 +1205,6 @@ class App:
         """Quick save every item in the strip with the current credit settings."""
         if not self.batch:
             return
-        self.remember_artist(self.post_handle)
         s = self.current_settings()
         save_video = self.save_as_video_var.get()
         out_dir = self.quick_save_dir
@@ -1316,7 +1281,6 @@ class App:
         except OSError as e:
             messagebox.showerror("Could not save", f"Quick save folder is not usable:\n{e}")
             return
-        self.remember_artist(self.post_handle)
         self._save_image_to_path(path)
 
     def _motion_ext(self):
