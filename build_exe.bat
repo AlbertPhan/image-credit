@@ -15,14 +15,14 @@ if not errorlevel 1 (
 py -3 -m pip install --upgrade pyinstaller -r requirements.txt
 if errorlevel 1 goto :fail
 
-rem EXE icon from milky_small_icon_credit.png (small sizes use just the face).
+rem EXE icon from milky_small_icon.png.
 if not exist "%WORK%" mkdir "%WORK%"
 py -3 -c "import sys, image_credit; image_credit.save_icon(sys.argv[1])" "%WORK%\ImageCredit.ico"
 if errorlevel 1 goto :fail
 
 py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name ImageCredit ^
     --workpath "%WORK%\build" --specpath "%WORK%" --distpath "%~dp0dist" ^
-    --icon "%WORK%\ImageCredit.ico" --add-data "%~dp0milky_small_icon_credit.png;." ^
+    --icon "%WORK%\ImageCredit.ico" --add-data "%~dp0milky_small_icon.png;." ^
     --collect-binaries imageio_ffmpeg --hidden-import find_sources "%~dp0image_credit.py"
 if errorlevel 1 goto :fail
 
