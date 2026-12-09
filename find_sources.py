@@ -2,8 +2,8 @@
 
 Files saved from a browser are named after Twitter's media ID (e.g. HPSZtltbkAA2Qeu.jpg). This
 tool reads your Twitter data archive (posts you liked, replied to, reposted or quoted), looks those
-posts up, and matches their media IDs to your files. Matched files are renamed to
-<handle>_<post id>_<n>.<ext> and get a credited copy in their fandom's quick save folder.
+posts up, and matches their media IDs to your files. Matched files can be renamed to
+<handle>_<post id>_<n>.<ext>, and/or get a credited copy in their fandom's quick save folder.
 
 Run it from Image Credit ("Find original posts…") or on its own: python find_sources.py
 """
@@ -22,14 +22,19 @@ import webbrowser
 import zipfile
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
+
+from PIL import ImageTk
 
 import image_credit as ic
 
 CACHE_FILE = os.path.join(ic.APP_DIR, "post_cache.json")
 CONFIG_FILE = os.path.join(ic.APP_DIR, "find_sources.json")
+LAST_SCAN_FILE = os.path.join(ic.APP_DIR, "find_sources_last_scan.json")
 LOG_DIR = os.path.join(ic.APP_DIR, "source_logs")
 DEFAULT_SKIP = "Reactions, References, Streamer Art Slideshow"
 LOOKUP_THREADS = 4
+THUMB_SIZE = 32
 
 MEDIA_ID_RE = re.compile(r"^([A-Za-z0-9_-]{15})(?: ?\(\d+\))?$")  # also "ID (1)" from repeat saves
 POST_ID_RE = re.compile(r"^(\d{15,20})$")
@@ -234,7 +239,7 @@ def plan_row(path, handle, tweet_id, index, fandoms, taken):
     folder, name = os.path.split(path)
     ext = os.path.splitext(name)[1].lower()
     new_path = os.path.join(folder, f"{handle}_{tweet_id}_{index + 1}{ext}")
-    row = {"path": path, "new_path": new_path, "handle": handle, "tweet_id": tweet_id,
+    row = {"path": path, "new_path": new_path, "handle": handle, "tweet_id": tweet_id, "index": index,
            "url": post_url(handle, tweet_id), "use": True, "problem": ""}
     if norm(new_path) != norm(path) and (os.path.exists(new_path) or norm(new_path) in taken):
         row.update(use=False, problem=f"{os.path.basename(new_path)} already exists (duplicate?)")
@@ -253,10 +258,20 @@ def plan_row(path, handle, tweet_id, index, fandoms, taken):
     return row
 
 
-def apply_row(row, settings, log):
-    """Rename the file and its credited copy, or create the credited copy. Appends to log."""
+def row_actions(row, rename=True, credit=True):
+    """(will rename, will create a credited copy) for a row with these options on."""
+    will_rename = rename and norm(row["path"]) != norm(row["new_path"])
+    will_credit = credit and bool(row["quick_dir"]) and row["credit"] == "create credited copy"
+    return will_rename, will_credit
+
+
+def apply_row(row, settings, log, rename=True, credit=True):
+    """Rename the file (and its credited copy) and/or create the credited copy. Appends to log."""
     path, new_path, quick_dir = row["path"], row["new_path"], row["quick_dir"]
-    if norm(path) != norm(new_path):
+    will_rename, will_credit = row_actions(row, rename, credit)
+    if not will_rename:
+        new_path = path  # a credited copy is then named after the current file
+    if will_rename:
         if os.path.exists(new_path):
             raise FileExistsError(f"{os.path.basename(new_path)} already exists")
         os.rename(path, new_path)
@@ -269,7 +284,7 @@ def apply_row(row, settings, log):
                             + os.path.splitext(n)[1].lower())
                 if os.path.exists(os.path.join(quick_dir, new_name)):
                     log.writerow(["rename", os.path.join(quick_dir, n), os.path.join(quick_dir, new_name)])
-    if row["credit"] == "create credited copy" and quick_dir:
+    if will_credit:
         ext = None
         if ic.is_motion_file(new_path):
             ext = ".mp4" if settings.get("save_as_video") else ".gif"
@@ -297,6 +312,32 @@ def undo_log(log_path):
         except OSError as e:
             failed.append(f"{os.path.basename(dest)}: {e}")
     return done, failed
+
+
+AMBIGUOUS = "post has several images; check which one this is"
+
+
+def save_last_scan(root, rows, unmatched, summary):
+    """Remember a scan's results so the window can show them again without rescanning."""
+    keep = ("path", "handle", "tweet_id", "index", "ambiguous")
+    save_json(LAST_SCAN_FILE, {"root": root, "time": datetime.now().isoformat(timespec="minutes"),
+                               "summary": summary, "unmatched": unmatched,
+                               "rows": [{k: r[k] for k in keep if k in r} for r in rows]})
+
+
+def reload_rows(saved_rows, fandoms):
+    """Re-plan saved rows against the files as they are now; files that are gone (e.g. already
+    renamed) are dropped."""
+    taken, rows = set(), []
+    for r in saved_rows:
+        if not os.path.exists(r["path"]):
+            continue
+        row = plan_row(r["path"], r["handle"], r["tweet_id"], r["index"], fandoms, taken)
+        if r.get("ambiguous"):
+            row.update(use=False, ambiguous=True)
+            row["problem"] = row["problem"] or AMBIGUOUS
+        rows.append(row)
+    return rows
 
 
 # ---------------------------------------------------------------- scanning
@@ -409,7 +450,8 @@ class Scan:
         for path in by_post.get(tid, []):  # file named after the post itself
             row = plan_row(path, info["h"], tid, 0, self.fandoms, taken)
             if len({i for _, i in info["m"]}) > 1:
-                row.update(use=False, problem="post has several images; check which one this is")
+                row.update(use=False, ambiguous=True)
+                row["problem"] = row["problem"] or AMBIGUOUS
             self.emit("row", row)
 
 
@@ -418,9 +460,10 @@ class SourceFinder(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Find original posts")
-        self.geometry("1100x650")
+        self.geometry("1150x700")
         self.minsize(700, 400)
         self.rows, self.unmatched, self.scan = {}, [], None
+        self.unmatched_rows = {}  # iid -> path, for the "not found" rows
         self.events = queue.Queue()
         self.settings = ic.load_settings()
         cfg = load_json(CONFIG_FILE, {})
@@ -430,6 +473,15 @@ class SourceFinder(tk.Toplevel):
         self.root_var = tk.StringVar(value=cfg.get("root") or (fandom_dirs[0] if fandom_dirs
                                                                else self.settings["download_dir"]))
         self.skip_var = tk.StringVar(value=cfg.get("skip", DEFAULT_SKIP))
+        self.rename_var = tk.BooleanVar(value=cfg.get("rename", True))
+        self.credit_var = tk.BooleanVar(value=cfg.get("credit", True))
+        self.thumbs_var = tk.BooleanVar(value=cfg.get("thumbnails", False))
+        self.show_unmatched_var = tk.BooleanVar(value=cfg.get("show_unmatched", False))
+
+        # thumbnails: made by a worker thread, turned into PhotoImages on the UI thread
+        self.thumbs, self.thumb_wanted = {}, set()  # path -> PhotoImage (None if unreadable)
+        self.thumb_requests, self.thumb_results = queue.LifoQueue(), queue.Queue()
+        threading.Thread(target=self._thumb_worker, daemon=True).start()
 
         top = ttk.Frame(self, padding=8)
         top.pack(fill="x")
@@ -446,7 +498,7 @@ class SourceFinder(tk.Toplevel):
         ttk.Label(top, text="comma-separated; fandom quick save folders are always skipped",
                   foreground="#777777").grid(row=2, column=2, columnspan=2, sticky="w")
 
-        run = ttk.Frame(self, padding=(8, 0, 8, 6))
+        run = ttk.Frame(self, padding=(8, 0, 8, 4))
         run.pack(fill="x")
         self.scan_btn = ttk.Button(run, text="Scan", command=self.start_scan)
         self.scan_btn.pack(side="left")
@@ -456,16 +508,33 @@ class SourceFinder(tk.Toplevel):
                                           "cached, so a stopped scan resumes quickly.")
         self.status.pack(side="left", padx=6)
 
+        opts = ttk.Frame(self, padding=(8, 0, 8, 6))
+        opts.pack(fill="x")
+        ttk.Checkbutton(opts, text="Rename files", variable=self.rename_var,
+                        command=self._options_changed).pack(side="left")
+        ttk.Checkbutton(opts, text="Create credited copies", variable=self.credit_var,
+                        command=self._options_changed).pack(side="left", padx=(12, 0))
+        ttk.Separator(opts, orient="vertical").pack(side="left", fill="y", padx=12)
+        ttk.Checkbutton(opts, text="Thumbnails", variable=self.thumbs_var,
+                        command=self._thumbs_changed).pack(side="left")
+        ttk.Checkbutton(opts, text="Show unmatched files", variable=self.show_unmatched_var,
+                        command=self._show_unmatched_changed).pack(side="left", padx=(12, 0))
+
         mid = ttk.Frame(self, padding=(8, 0))
         mid.pack(fill="both", expand=True)
         cols = ("use", "file", "new", "artist", "credit")
-        self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
+        self.style = ttk.Style(self)
+        self.base_rowheight = tkfont.nametofont("TkDefaultFont").metrics("linespace") + 6
+        self.tree = ttk.Treeview(mid, columns=cols, show=("tree", "headings"), selectmode="extended",
+                                 style="SourceFinder.Treeview")
         for col, label, width, stretch in (("use", "✓", 30, False), ("file", "File", 260, True),
                                            ("new", "New name", 300, True), ("artist", "Artist", 120, False),
                                            ("credit", "Credited copy", 260, True)):
             self.tree.heading(col, text=label)
             self.tree.column(col, width=width, stretch=stretch, anchor="center" if col == "use" else "w")
         self.tree.tag_configure("off", foreground="#999999")
+        self.tree.tag_configure("idle", foreground="#999999")
+        self.tree.tag_configure("unmatched", foreground="#999999")
         self.tree.tag_configure("problem", foreground="#b00020")
         self.tree.tag_configure("done", foreground="#2e7d32")
         sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
@@ -475,6 +544,7 @@ class SourceFinder(tk.Toplevel):
         self.tree.bind("<Button-1>", self._click)
         self.tree.bind("<space>", lambda e: self._toggle(self.tree.selection()))
         self.tree.bind("<Double-1>", self._open_post)
+        self._apply_thumb_layout()
 
         bottom = ttk.Frame(self, padding=8)
         bottom.pack(fill="x")
@@ -483,21 +553,25 @@ class SourceFinder(tk.Toplevel):
         ttk.Button(bottom, text="Open post", command=self._open_post).pack(side="left")
         self.unmatched_btn = ttk.Button(bottom, text="Save unmatched list…", command=self.save_unmatched,
                                         state="disabled")
-        self.unmatched_btn.pack(side="left", padx=6)
+        self.unmatched_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(bottom, text="Load unmatched list…", command=self.load_unmatched).pack(side="left", padx=6)
         ttk.Button(bottom, text="Undo a previous run…", command=self.undo).pack(side="left")
         self.apply_btn = ttk.Button(bottom, text="Rename & credit selected (0)", command=self.apply)
         self.apply_btn.pack(side="right")
-        ttk.Label(bottom, text="Double-click a row to open its post.", foreground="#777777").pack(
+        ttk.Label(bottom, text="Double-click a row to open its post (or file).", foreground="#777777").pack(
             side="right", padx=10)
 
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(100, self._poll)
+        self.after(150, self._restore_last_scan)
 
     # ------------------------------------------------------------ inputs
     def _save_config(self):
         try:
             save_json(CONFIG_FILE, {"archive": self.archive_var.get(), "root": self.root_var.get(),
-                                    "skip": self.skip_var.get()})
+                                    "skip": self.skip_var.get(), "rename": self.rename_var.get(),
+                                    "credit": self.credit_var.get(), "thumbnails": self.thumbs_var.get(),
+                                    "show_unmatched": self.show_unmatched_var.get()})
         except OSError:
             pass
 
@@ -518,20 +592,32 @@ class SourceFinder(tk.Toplevel):
         if path:
             self.root_var.set(os.path.normpath(path))
 
+    def _options_changed(self):
+        self._save_config()
+        for iid in self.rows:
+            self._style(iid)
+        self._update_apply()
+
     # ------------------------------------------------------------ scanning
+    def _clear(self):
+        self.tree.delete(*self.tree.get_children())
+        for iid in self.unmatched_rows:  # detached rows aren't children
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+        self.rows, self.unmatched, self.unmatched_rows = {}, [], {}
+        self.unmatched_btn.config(state="disabled")
+
     def start_scan(self):
         archive, root = self.archive_var.get().strip(), self.root_var.get().strip()
         if not os.path.exists(archive):
             ic.show_error("No archive", "Choose your Twitter archive (.zip or extracted folder).",
-                                 parent=self)
+                          parent=self)
             return
         if not os.path.isdir(root):
             ic.show_error("No folder", "Choose your fan art folder.", parent=self)
             return
         self._save_config()
-        self.tree.delete(*self.tree.get_children())
-        self.rows, self.unmatched = {}, []
-        self.unmatched_btn.config(state="disabled")
+        self._clear()
         self.scan_btn.config(state="disabled")
         self.apply_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
@@ -544,6 +630,35 @@ class SourceFinder(tk.Toplevel):
             self.scan.stop.set()
             self.status.config(text="Stopping after the current lookups…")
 
+    def _restore_last_scan(self):
+        """Show the last scan's results (re-checked against the files now) instead of rescanning."""
+        last = load_json(LAST_SCAN_FILE, None)
+        if not last or norm(last.get("root", "")) != norm(self.root_var.get() or "."):
+            return
+        self.scan_btn.config(state="disabled")
+        fandoms = ic.load_settings().get("fandoms", [])
+        self.status.config(text="Loading the last scan…")
+
+        def work():
+            try:
+                rows = reload_rows(last.get("rows", []), fandoms)
+                unmatched = [p for p in last.get("unmatched", []) if os.path.exists(p)]
+                self.events.put(("restored", (rows, unmatched, last)))
+            except Exception as e:
+                self.events.put(("error", e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_restored(self, data):
+        rows, unmatched, last = data
+        for row in rows:
+            self._on_row(row)
+        self._set_unmatched(unmatched)
+        self._scan_finished()
+        when = last.get("time", "").replace("T", " ")
+        self.status.config(text=f"Last scan ({when}): {len(self.rows):,} files to update, "
+                                f"{len(self.unmatched):,} not found. Click Scan to look again.")
+
     def _poll(self):
         try:
             while True:
@@ -552,48 +667,179 @@ class SourceFinder(tk.Toplevel):
         except queue.Empty:
             pass
         if self.winfo_exists():
+            self._poll_thumbs()
             self.after(100, self._poll)
 
     def _on_status(self, text):
         self.status.config(text=text)
 
     def _on_row(self, row):
-        root = self.root_var.get()
         iid = self.tree.insert("", "end", values=(
-            "☑" if row["use"] else "☐", os.path.relpath(row["path"], root),
+            "☑" if row["use"] else "☐", self._rel(row["path"]),
             "(name is fine)" if norm(row["new_path"]) == norm(row["path"]) else os.path.basename(row["new_path"]),
             "@" + row["handle"], row["problem"] or row["credit"]))
         self.rows[iid] = row
         self._style(iid)
+        self._set_thumb(iid, row["path"])
         self._update_apply()
+
+    def _rel(self, path):
+        try:
+            return os.path.relpath(path, self.root_var.get())
+        except ValueError:  # another drive
+            return path
 
     def _on_error(self, e):
         self._scan_finished()
         self.status.config(text="Scan failed")
-        ic.show_error("Scan failed", str(e), parent=self)
+        ic.show_error("Scan failed", e, parent=self)
 
     def _on_done(self, r):
         self._scan_finished()
-        self.unmatched = r["unmatched"]
+        self._set_unmatched(r["unmatched"])
         c = r["counts"]
         found = (f"Archive @{r['username']}: {c['likes']:,} likes, {c['replies']:,} replies, "
                  f"{c['reposts']:,} reposts, {c['quotes']:,} quotes")
         tail = (f" · stopped with {r['not_checked']:,} posts not checked yet (Scan resumes)"
                 if r["stopped"] and r["not_checked"] else "")
-        self.status.config(text=f"{found} · {len(self.rows):,} files to update, "
-                                f"{len(self.unmatched):,} not found, "
-                                f"{r['other']:,} with other names skipped{tail}")
-        self.unmatched_btn.config(state="normal" if self.unmatched else "disabled")
+        summary = (f"{found} · {len(self.rows):,} files to update, {len(self.unmatched):,} not found, "
+                   f"{r['other']:,} with other names skipped{tail}")
+        self.status.config(text=summary)
+        try:
+            save_last_scan(self.root_var.get(), list(self.rows.values()), self.unmatched, summary)
+        except OSError:
+            pass
 
     def _scan_finished(self):
         self.scan_btn.config(state="normal")
         self.stop_btn.config(state="disabled")
         self._update_apply()
 
+    # ------------------------------------------------------------ unmatched files
+    def _set_unmatched(self, paths):
+        """Replace the "not found" rows (shown at the end of the list if Show unmatched is on)."""
+        for iid in self.unmatched_rows:
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+        self.unmatched, self.unmatched_rows = list(paths), {}
+        for path in self.unmatched:
+            iid = self.tree.insert("", "end", values=("", self._rel(path), "no post found", "", ""),
+                                   tags=("unmatched",))
+            self.unmatched_rows[iid] = path
+            self._set_thumb(iid, path)
+            if not self.show_unmatched_var.get():
+                self.tree.detach(iid)
+        self.unmatched_btn.config(state="normal" if self.unmatched else "disabled")
+
+    def _show_unmatched_changed(self):
+        self._save_config()
+        show = self.show_unmatched_var.get()
+        for iid in self.unmatched_rows:
+            if show:
+                self.tree.move(iid, "", "end")
+            else:
+                self.tree.detach(iid)
+
+    def save_unmatched(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Save unmatched list",
+                                            defaultextension=".txt", initialfile="unmatched_fanart.txt",
+                                            filetypes=[("Text", "*.txt")])
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(self.unmatched) + "\n")
+
+    def load_unmatched(self):
+        path = filedialog.askopenfilename(parent=self, title="Load unmatched list",
+                                          filetypes=[("Text", "*.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        with open(path, encoding="utf-8") as f:
+            listed = [line.strip() for line in f if line.strip()]
+        found = [p for p in listed if os.path.isfile(p)]
+        self.show_unmatched_var.set(True)
+        self._set_unmatched(found)
+        self._save_config()
+        gone = len(listed) - len(found)
+        self.status.config(text=f"Loaded {len(found):,} unmatched files"
+                                + (f" ({gone:,} no longer exist, e.g. renamed)" if gone else "")
+                                + ". Double-click one to open it.")
+        if self.unmatched_rows:
+            self.tree.see(next(iter(self.unmatched_rows)))
+
+    # ------------------------------------------------------------ thumbnails
+    def _apply_thumb_layout(self):
+        on = self.thumbs_var.get()
+        self.style.configure("SourceFinder.Treeview",
+                             rowheight=max(self.base_rowheight, THUMB_SIZE + 4) if on else self.base_rowheight)
+        self.tree.column("#0", width=THUMB_SIZE + 12 if on else 0, minwidth=0, stretch=False)
+
+    def _thumbs_changed(self):
+        self._save_config()
+        self._apply_thumb_layout()
+
+    def _path_of(self, iid):
+        row = self.rows.get(iid)
+        return row["path"] if row else self.unmatched_rows.get(iid)
+
+    def _set_thumb(self, iid, path):
+        photo = self.thumbs.get(path)
+        if photo:
+            self.tree.item(iid, image=photo)
+
+    def _thumb_worker(self):
+        while True:
+            path = self.thumb_requests.get()
+            try:
+                img = ic.file_thumbnail(path, THUMB_SIZE)
+            except Exception:
+                img = None
+            self.thumb_results.put((path, img))
+
+    def _visible_iids(self):
+        children = self.tree.get_children()
+        if not children:
+            return []
+        lo, hi = self.tree.yview()
+        first = max(0, int(lo * len(children)) - 2)
+        return children[first:min(len(children), int(hi * len(children)) + 3)]
+
+    def _poll_thumbs(self):
+        """Ask for thumbnails of the rows on screen, and put finished ones on their rows."""
+        done = {}
+        try:
+            for _ in range(50):
+                path, img = self.thumb_results.get_nowait()
+                done[path] = img
+        except queue.Empty:
+            pass
+        for path, img in done.items():
+            self.thumbs[path] = ImageTk.PhotoImage(img) if img else None
+        if done:
+            for iid in list(self.rows) + list(self.unmatched_rows):
+                if self._path_of(iid) in done:
+                    self._set_thumb(iid, self._path_of(iid))
+        if not self.thumbs_var.get():
+            return
+        for iid in self._visible_iids():
+            path = self._path_of(iid)
+            if path and path not in self.thumbs and path not in self.thumb_wanted:
+                self.thumb_wanted.add(path)
+                self.thumb_requests.put(path)
+
     # ------------------------------------------------------------ rows
+    def _actions(self, row):
+        return row_actions(row, self.rename_var.get(), self.credit_var.get())
+
     def _style(self, iid):
         row = self.rows[iid]
-        tag = "done" if row.get("done") else "problem" if row["problem"] else "" if row["use"] else "off"
+        if row.get("done"):
+            tag = "done"
+        elif row["problem"]:
+            tag = "problem"
+        elif not any(self._actions(row)):
+            tag = "idle"  # nothing to do with the current options
+        else:
+            tag = "" if row["use"] else "off"
         self.tree.item(iid, tags=(tag,) if tag else ())
         self.tree.set(iid, "use", "✔" if row.get("done") else "☑" if row["use"] else "☐")
 
@@ -618,25 +864,40 @@ class SourceFinder(tk.Toplevel):
         self._update_apply()
 
     def _selected_rows(self):
-        return [(iid, r) for iid, r in self.rows.items() if r["use"] and not r.get("done")]
+        return [(iid, r) for iid, r in self.rows.items()
+                if r["use"] and not r.get("done") and any(self._actions(r))]
+
+    def _action_name(self):
+        rename, credit = self.rename_var.get(), self.credit_var.get()
+        return ("Rename & credit" if rename and credit else "Rename" if rename
+                else "Credit" if credit else None)
 
     def _update_apply(self):
         n = len(self._selected_rows())
         busy = self.scan_btn["state"] == "disabled"
-        self.apply_btn.config(text=f"Rename & credit selected ({n:,})",
-                              state="normal" if n and not busy else "disabled")
+        name = self._action_name()
+        self.apply_btn.config(text=f"{name} selected ({n:,})" if name else "Nothing to do",
+                              state="normal" if n and name and not busy else "disabled")
 
     def _open_post(self, e=None):
         iid = self.tree.identify_row(e.y) if e else (self.tree.selection() or [None])[0]
         if iid in self.rows:
             webbrowser.open(self.rows[iid]["url"])
+        elif iid in self.unmatched_rows:
+            try:
+                os.startfile(self.unmatched_rows[iid])
+            except OSError as err:
+                ic.show_error("Could not open file", err, parent=self)
 
     # ------------------------------------------------------------ apply / undo
     def apply(self):
         chosen = self._selected_rows()
+        rename, credit = self.rename_var.get(), self.credit_var.get()
+        what = (f"Rename {len(chosen):,} file(s) and create their credited copies?" if rename and credit
+                else f"Rename {len(chosen):,} file(s)? No credited copies will be made." if rename
+                else f"Create credited copies of {len(chosen):,} file(s)? Files keep their names.")
         if not chosen or not messagebox.askyesno(
-                "Rename & credit", f"Rename {len(chosen):,} file(s) and create their credited copies?\n\n"
-                                   "A log is kept, so you can undo this run later.", parent=self):
+                self._action_name(), what + "\n\nA log is kept, so you can undo this run later.", parent=self):
             return
         os.makedirs(LOG_DIR, exist_ok=True)
         log_path = os.path.join(LOG_DIR, datetime.now().strftime("find_sources_%Y%m%d_%H%M%S.csv"))
@@ -651,7 +912,7 @@ class SourceFinder(tk.Toplevel):
                 log.writerow(["action", "from", "to"])
                 for n, (iid, row) in enumerate(chosen, 1):
                     try:
-                        apply_row(row, settings, log)
+                        apply_row(row, settings, log, rename, credit)
                         f.flush()
                         results.put((iid, None, n))
                     except Exception as e:
@@ -675,7 +936,7 @@ class SourceFinder(tk.Toplevel):
                     iid, err, n = item
                     row = self.rows[iid]
                     if err:
-                        failed.append(f"{os.path.basename(row['path'])}: {err}")
+                        failed.append(f"{os.path.basename(row['path'])}: {ic.error_text(err)}")
                         row["problem"] = str(err)
                         self.tree.set(iid, "credit", str(err))
                     else:
@@ -700,14 +961,6 @@ class SourceFinder(tk.Toplevel):
         self.status.config(text=f"Undid {done:,} change(s). Scan again to refresh the list.")
         if failed:
             ic.show_error("Some changes could not be undone", "\n".join(failed[:30]), parent=self)
-
-    def save_unmatched(self):
-        path = filedialog.asksaveasfilename(parent=self, title="Save unmatched list",
-                                            defaultextension=".txt", initialfile="unmatched_fanart.txt",
-                                            filetypes=[("Text", "*.txt")])
-        if path:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("\n".join(self.unmatched) + "\n")
 
     def close(self):
         if self.scan:

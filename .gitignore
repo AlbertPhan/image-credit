@@ -6,4 +6,5 @@ dist/
 *.spec
 post_cache.json
 find_sources.json
+find_sources_last_scan.json
 source_logs/

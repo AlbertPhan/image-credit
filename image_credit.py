@@ -585,6 +585,7 @@ def file_thumbnail(path, size=64):
     else:
         img = Image.open(path)
         img.seek(0)
+        img.draft("RGB", (size * 2, size * 2))  # JPEGs: decode at reduced size, much faster
     img = img.convert("RGB")
     img.thumbnail((size, size), Image.LANCZOS)
     return img
