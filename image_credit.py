@@ -1428,8 +1428,26 @@ class App:
         self.root.destroy()
 
 
+ICON_FILE = "milky_small_icon_credit.png"
+
+
+def set_window_icon(root):
+    """Use the app icon for the title bar and taskbar (the EXE bundles it in sys._MEIPASS)."""
+    folder = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    try:
+        img = Image.open(os.path.join(folder, ICON_FILE)).convert("RGBA")
+        n = max(img.size)
+        square = Image.new("RGBA", (n, n), (0, 0, 0, 255))
+        square.paste(img, ((n - img.width) // 2, (n - img.height) // 2))
+        root._icons = [ImageTk.PhotoImage(square.resize((s, s), Image.LANCZOS)) for s in (64, 32, 16)]
+        root.iconphoto(True, *root._icons)
+    except Exception:
+        pass  # no icon is better than not starting
+
+
 def main():
     root = tk.Tk()
+    set_window_icon(root)
     # The EXE has no console, so show unexpected errors in a dialog instead of losing them.
     def report_error(exc_type, exc, tb):
         import traceback
