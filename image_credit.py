@@ -6,6 +6,7 @@ percentage of the bar, so the credit looks the same at any resolution.
 Run:  python image_credit.py [optional_image_path_or_twitter_url]
 """
 
+import errno
 import hashlib
 import io
 import json
@@ -650,9 +651,20 @@ def quick_save_path(image_path, out_dir="", ext=None):
     return base + "_credit" + ext.lower()
 
 
+CLOUD_HINT = ("\n\nIf this folder is synced by Nextcloud, OneDrive, Dropbox or another cloud "
+              "service, check that its app is running: some won't let files be created there "
+              "while it's closed.")
+
+
 def error_text(e):
-    """'ErrorType: message' for an exception, so a copied error says what kind it was."""
-    return f"{type(e).__name__}: {e}"
+    """'ErrorType: message' for an exception, so a copied error says what kind it was.
+
+    "Invalid argument" when creating a file usually means a cloud-synced folder whose sync
+    app isn't running, so that gets a hint."""
+    text = f"{type(e).__name__}: {e}"
+    if (isinstance(e, OSError) and e.errno == errno.EINVAL) or "Invalid argument" in str(e):
+        text += CLOUD_HINT
+    return text
 
 
 def show_error(title, message, parent=None):
