@@ -273,18 +273,37 @@ def find_ffmpeg():
         return shutil.which("ffmpeg")
 
 
-def run_ffmpeg(args, what):
+def temp_file(suffix, prefix="image_credit_"):
+    """Path of a new empty file in the system temp folder."""
+    fd, path = tempfile.mkstemp(suffix=suffix, prefix=prefix)
+    os.close(fd)
+    return path
+
+
+def run_ffmpeg(args, what, out=None):
+    """Run ffmpeg with args; with `out`, ffmpeg's output file is appended to args.
+
+    ffmpeg writes `out` in the system temp folder and the result is then copied into place:
+    ffmpeg can fail to create files in some synced folders (e.g. Nextcloud, "Invalid argument")
+    where Python can write fine."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("GIF and video support needs ffmpeg: install it, "
                            "or run  pip install imageio-ffmpeg")
-    result = subprocess.run(
-        [ffmpeg, "-y", "-loglevel", "error", *args], capture_output=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if result.returncode != 0:
-        err = result.stderr.decode("utf-8", "replace").strip()[-500:]
-        raise RuntimeError(f"ffmpeg could not {what}:\n{err}")
-    return result.stdout
+    tmp = temp_file(os.path.splitext(out)[1]) if out else None
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", *args, *([tmp] if tmp else [])],
+            capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode != 0:
+            err = result.stderr.decode("utf-8", "replace").strip()[-500:]
+            raise RuntimeError(f"ffmpeg could not {what}:\n{err}")
+        if tmp:
+            shutil.copyfile(tmp, out)
+        return result.stdout
+    finally:
+        if tmp:
+            remove_quietly(tmp)
 
 
 def gif_limit_filter():
@@ -314,8 +333,7 @@ def credit_motion(src, dest, bar, to_gif, limit_gif=False):
     """
     # The bar goes in the system temp folder, not beside dest: a sync client (Nextcloud,
     # OneDrive…) watching the output folder can lock a new file there before ffmpeg reads it.
-    fd, bar_file = tempfile.mkstemp(suffix=".png", prefix="image_credit_bar_")
-    os.close(fd)
+    bar_file = temp_file(".png", "image_credit_bar_")
     bar.save(bar_file)
     try:
         stack = f"[0:v]pad=iw:ih+{bar.height}:0:0:black[p];[p][1:v]overlay=0:H-h"
@@ -324,14 +342,14 @@ def credit_motion(src, dest, bar, to_gif, limit_gif=False):
             graph = f"{stack}[s];[s]{pre}{GIF_PALETTE_FILTER}"
             trim = ["-t", str(VIDEO_GIF_MAX_SECONDS)] if limit_gif else []
             run_ffmpeg([*trim, "-i", src, "-i", bar_file, "-filter_complex", graph,
-                        "-an", "-loop", "0", dest], "make the GIF")
+                        "-an", "-loop", "0"], "make the GIF", out=dest)
         else:
             # H.264 needs even dimensions.
             graph = f"{stack},pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[v]"
             run_ffmpeg(["-i", src, "-i", bar_file, "-filter_complex", graph,
                         "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-crf", "18",
                         "-preset", "medium", "-c:a", "aac", "-b:a", "192k",
-                        "-movflags", "+faststart", dest], "make the MP4")
+                        "-movflags", "+faststart"], "make the MP4", out=dest)
     finally:
         remove_quietly(bar_file)
 
@@ -352,8 +370,8 @@ def mp4_to_gif(src, dest, limit=False):
     """
     pre = gif_limit_filter() if limit else ""
     trim = ["-t", str(VIDEO_GIF_MAX_SECONDS)] if limit else []
-    run_ffmpeg([*trim, "-i", src, "-an", "-vf", pre + GIF_PALETTE_FILTER, "-loop", "0", dest],
-               "convert to GIF")
+    run_ffmpeg([*trim, "-i", src, "-an", "-vf", pre + GIF_PALETTE_FILTER, "-loop", "0"],
+               "convert to GIF", out=dest)
 
 
 def _download(url, path):
@@ -380,8 +398,7 @@ def download_media_item(item, stem, keep_video=False):
     path = stem + media_ext(item, keep_video)
     if kind in ("gif", "video") and not keep_video:
         # Temp copy outside the download folder, so a sync client there can't lock it.
-        fd, tmp = tempfile.mkstemp(suffix=".mp4", prefix="image_credit_dl_")
-        os.close(fd)
+        tmp = temp_file(".mp4", "image_credit_dl_")
         try:
             _download(media_url, tmp)
             mp4_to_gif(tmp, path, limit=(kind == "video"))
