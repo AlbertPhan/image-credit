@@ -522,11 +522,11 @@ class SourceFinder(tk.Toplevel):
     def start_scan(self):
         archive, root = self.archive_var.get().strip(), self.root_var.get().strip()
         if not os.path.exists(archive):
-            messagebox.showerror("No archive", "Choose your Twitter archive (.zip or extracted folder).",
+            ic.show_error("No archive", "Choose your Twitter archive (.zip or extracted folder).",
                                  parent=self)
             return
         if not os.path.isdir(root):
-            messagebox.showerror("No folder", "Choose your fan art folder.", parent=self)
+            ic.show_error("No folder", "Choose your fan art folder.", parent=self)
             return
         self._save_config()
         self.tree.delete(*self.tree.get_children())
@@ -570,7 +570,7 @@ class SourceFinder(tk.Toplevel):
     def _on_error(self, e):
         self._scan_finished()
         self.status.config(text="Scan failed")
-        messagebox.showerror("Scan failed", str(e), parent=self)
+        ic.show_error("Scan failed", str(e), parent=self)
 
     def _on_done(self, r):
         self._scan_finished()
@@ -670,7 +670,7 @@ class SourceFinder(tk.Toplevel):
                         self.status.config(text=f"Updated {len(chosen) - len(failed):,} file(s). "
                                                 f"Log: {log_path}")
                         if failed:
-                            messagebox.showerror("Some files failed", "\n".join(failed[:30]), parent=self)
+                            ic.show_error("Some files failed", "\n".join(failed[:30]), parent=self)
                         return
                     iid, err, n = item
                     row = self.rows[iid]
@@ -699,7 +699,7 @@ class SourceFinder(tk.Toplevel):
         done, failed = undo_log(path)
         self.status.config(text=f"Undid {done:,} change(s). Scan again to refresh the list.")
         if failed:
-            messagebox.showerror("Some changes could not be undone", "\n".join(failed[:30]), parent=self)
+            ic.show_error("Some changes could not be undone", "\n".join(failed[:30]), parent=self)
 
     def save_unmatched(self):
         path = filedialog.asksaveasfilename(parent=self, title="Save unmatched list",

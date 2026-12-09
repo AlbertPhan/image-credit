@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import urllib.request
@@ -311,7 +312,10 @@ def credit_motion(src, dest, bar, to_gif, limit_gif=False):
 
     Writes an MP4 (H.264, keeps audio) or, with to_gif, an animated GIF.
     """
-    bar_file = dest + ".bar.png"
+    # The bar goes in the system temp folder, not beside dest: a sync client (Nextcloud,
+    # OneDrive…) watching the output folder can lock a new file there before ffmpeg reads it.
+    fd, bar_file = tempfile.mkstemp(suffix=".png", prefix="image_credit_bar_")
+    os.close(fd)
     bar.save(bar_file)
     try:
         stack = f"[0:v]pad=iw:ih+{bar.height}:0:0:black[p];[p][1:v]overlay=0:H-h"
@@ -329,8 +333,15 @@ def credit_motion(src, dest, bar, to_gif, limit_gif=False):
                         "-preset", "medium", "-c:a", "aac", "-b:a", "192k",
                         "-movflags", "+faststart", dest], "make the MP4")
     finally:
-        if os.path.exists(bar_file):
-            os.remove(bar_file)
+        remove_quietly(bar_file)
+
+
+def remove_quietly(path):
+    """Delete a temporary file, ignoring errors (e.g. it's still locked by another program)."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def mp4_to_gif(src, dest, limit=False):
@@ -368,13 +379,14 @@ def download_media_item(item, stem, keep_video=False):
     kind, media_url = item["kind"], item["url"]
     path = stem + media_ext(item, keep_video)
     if kind in ("gif", "video") and not keep_video:
-        tmp = stem + ".download.mp4"
+        # Temp copy outside the download folder, so a sync client there can't lock it.
+        fd, tmp = tempfile.mkstemp(suffix=".mp4", prefix="image_credit_dl_")
+        os.close(fd)
         try:
             _download(media_url, tmp)
             mp4_to_gif(tmp, path, limit=(kind == "video"))
         finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+            remove_quietly(tmp)
         return path
     if "pbs.twimg.com/media/" in media_url and "name=" not in media_url:
         media_url += ("&" if "?" in media_url else "?") + "name=orig"
@@ -619,6 +631,63 @@ def quick_save_path(image_path, out_dir="", ext=None):
         ext = ".jpg"
 
     return base + "_credit" + ext.lower()
+
+
+def error_text(e):
+    """'ErrorType: message' for an exception, so a copied error says what kind it was."""
+    return f"{type(e).__name__}: {e}"
+
+
+def show_error(title, message, parent=None):
+    """Error dialog like messagebox.showerror, but the text can be selected and has a Copy button."""
+    parent = parent or tk._default_root
+    message = error_text(message) if isinstance(message, BaseException) else str(message)
+    win = tk.Toplevel(parent)
+    win.withdraw()
+    win.title(title)
+    win.transient(parent)
+    frame = ttk.Frame(win, padding=12)
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(1, weight=1)
+    frame.rowconfigure(0, weight=1)
+    ttk.Label(frame, image="::tk::icons::error").grid(row=0, column=0, sticky="n", padx=(0, 10))
+
+    width = min(max([len(line) for line in message.splitlines()] + [40]), 90)
+    rows = sum(max(1, -(-len(line) // width)) for line in message.splitlines() or [""])
+    text = tk.Text(frame, wrap="word", width=width, height=min(max(rows, 2), 20), relief="flat",
+                   background=win.cget("background"), font="TkDefaultFont", cursor="xterm")
+    text.insert("1.0", message)
+    text.config(state="disabled")  # read-only, but still selectable with the mouse and Ctrl+C
+    text.grid(row=0, column=1, sticky="nsew")
+    if rows > 20:
+        sb = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        sb.grid(row=0, column=2, sticky="ns")
+        text.config(yscrollcommand=sb.set)
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=1, column=0, columnspan=3, sticky="e", pady=(10, 0))
+
+    def copy():
+        win.clipboard_clear()
+        win.clipboard_append(f"{title}\n{message}")
+        copy_btn.config(text="Copied")
+
+    copy_btn = ttk.Button(buttons, text="Copy error", command=copy)
+    copy_btn.pack(side="left", padx=(0, 6))
+    ok = ttk.Button(buttons, text="OK", command=win.destroy)
+    ok.pack(side="left")
+    win.bind("<Escape>", lambda e: win.destroy())
+    win.bind("<Return>", lambda e: win.destroy())
+    win.bell()
+    win.deiconify()
+    if parent is not None and parent.winfo_viewable():
+        win.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - win.winfo_width()) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - win.winfo_height()) // 3
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    ok.focus_set()
+    win.grab_set()
+    win.wait_window()
 
 
 class MediaPicker(tk.Toplevel):
@@ -898,7 +967,7 @@ class App:
         if not name:
             return None
         if name == NO_FANDOM or self._fandom(name):
-            messagebox.showerror(title, f'There is already a fandom called "{name}".')
+            show_error(title, f'There is already a fandom called "{name}".')
             return None
         return name
 
@@ -922,7 +991,7 @@ class App:
         if name == f["name"]:
             return
         if name and (name == NO_FANDOM or self._fandom(name)):
-            messagebox.showerror("Rename fandom", f'There is already a fandom called "{name}".')
+            show_error("Rename fandom", f'There is already a fandom called "{name}".')
             return
         if not name:
             return
@@ -967,7 +1036,7 @@ class App:
             os.makedirs(path, exist_ok=True)
             os.startfile(path)
         except OSError as e:
-            messagebox.showerror("Could not open folder", f"{path}\n\n{e}")
+            show_error("Could not open folder", f"{path}\n\n{e}")
 
     def open_download_dir(self):
         self._open_folder(self.download_dir_var.get() or DOWNLOAD_DIR)
@@ -1006,7 +1075,7 @@ class App:
         try:
             img, animation, is_video = load_media(path)
         except Exception as e:
-            messagebox.showerror("Could not open file", str(e))
+            show_error("Could not open file", str(e))
             return False
         self.image, self.image_path, self.animation = img, path, animation
         self.video_path = path if is_video else None
@@ -1070,7 +1139,7 @@ class App:
             return
         parsed = parse_tweet_url(url)
         if not parsed:
-            messagebox.showerror("Not a post URL", "Paste a link like https://x.com/artist/status/123…")
+            show_error("Not a post URL", "Paste a link like https://x.com/artist/status/123…")
             return
         if str(self.fetch_btn["state"]) == "disabled":
             return  # a download is already running
@@ -1084,13 +1153,13 @@ class App:
         if isinstance(result, Exception):
             self._set_busy(False, self.fetch_buttons)
             self.info.config(text="Download failed")
-            messagebox.showerror("Could not download", str(result))
+            show_error("Could not download", result)
             return
         handle, items = result
         if not items:
             self._set_busy(False, self.fetch_buttons)
             self.info.config(text="Nothing to download")
-            messagebox.showerror("Could not download", f"Post by @{handle} has no photos, GIFs or videos.")
+            show_error("Could not download", f"Post by @{handle} has no photos, GIFs or videos.")
             return
         if index is not None and 0 <= index < len(items):
             chosen = [index]  # the link points at one specific photo/video
@@ -1168,7 +1237,7 @@ class App:
             details = "\n".join(f"Item {i + 1}: {err}" for i, err in failed)
             if not ok:
                 self.info.config(text="Download failed")
-            messagebox.showerror("Could not download",
+            show_error("Could not download",
                                  f"{len(failed)} of {len(results)} item(s) failed:\n\n{details}")
 
     # ------------------------------------------------------------ batch strip
@@ -1234,7 +1303,7 @@ class App:
             save_settings(s)
             self.info.config(text=f"Saved {len(saved)} of {len(sources)} files" + self.download_note)
             if failed:
-                messagebox.showerror("Could not save", "\n".join(f"{name}: {e}" for name, e in failed))
+                show_error("Could not save", "\n".join(f"{name}: {error_text(e)}" for name, e in failed))
 
         self._background(job, done)
 
@@ -1280,7 +1349,7 @@ class App:
         try:
             path = quick_save_path(self.image_path, self.quick_save_dir, self._motion_ext())
         except OSError as e:
-            messagebox.showerror("Could not save", f"Quick save folder is not usable:\n{e}")
+            show_error("Could not save", f"Quick save folder is not usable:\n{e}")
             return
         self._save_image_to_path(path)
 
@@ -1293,7 +1362,7 @@ class App:
     def _save_image_to_path(self, path):
         ext = os.path.splitext(path)[1].lower()
         if ext == ".mp4" and not (self.animation or self.video_path):
-            messagebox.showerror("Could not save", "MP4 output is only for GIFs and videos.")
+            show_error("Could not save", "MP4 output is only for GIFs and videos.")
             return
         s = self.current_settings()
         src = self.image_path
@@ -1310,7 +1379,7 @@ class App:
             self._set_busy(False)
             if isinstance(result, Exception):
                 self.info.config(text="Save failed")
-                messagebox.showerror("Could not save", str(result))
+                show_error("Could not save", result)
                 return
             save_settings(s)
             self.info.config(text=f"Saved {os.path.basename(path)}" + self.download_note)
@@ -1335,7 +1404,7 @@ def main():
     # The EXE has no console, so show unexpected errors in a dialog instead of losing them.
     def report_error(exc_type, exc, tb):
         import traceback
-        messagebox.showerror("Image Credit error",
+        show_error("Image Credit error",
                              "".join(traceback.format_exception(exc_type, exc, tb))[-2000:])
     root.report_callback_exception = report_error
     try:
