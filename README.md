@@ -47,7 +47,7 @@ Art saved from a browser before using this app is usually named after Twitter's 
    - Folders listed under **Skip folders** are left alone (by default Reactions, References and Streamer Art Slideshow), and so are fandom quick save folders.
    - The tool checks your own posts, reposts, posts you replied to or quoted, and posts you liked. Reposts and your own posts are matched straight from the archive. The others are looked up one by one, which can take a while for thousands of likes.
    - Lookups are cached in `post_cache.json`, so **Stop** and **Scan** again resume quickly. Scanning stops early once every file is matched.
-3. Review the list. Untick anything you don't want, and double-click a row to open its post. Tick **Thumbnails** to see a small preview on each row.
+3. Review the list. Untick anything you don't want, and double-click a row to open its post. Tick **Thumbnails** to see a preview on each row, and pick its size (32–160 px) beside it.
 4. Choose what to do with **Rename files** and **Create credited copies** (either or both), then click the button at the bottom right:
    - **Rename files**: each file is renamed to `<handle>_<post id>_<n>.<ext>`. An old credited copy is renamed to match.
    - **Create credited copies**: if the file's folder belongs to a fandom, a credited copy (`X: @handle`, with your current credit settings) is made in the fandom's quick save folder.

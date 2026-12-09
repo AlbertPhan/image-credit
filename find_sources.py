@@ -34,7 +34,7 @@ LAST_SCAN_FILE = os.path.join(ic.APP_DIR, "find_sources_last_scan.json")
 LOG_DIR = os.path.join(ic.APP_DIR, "source_logs")
 DEFAULT_SKIP = "Reactions, References, Streamer Art Slideshow"
 LOOKUP_THREADS = 4
-THUMB_SIZE = 32
+THUMB_SIZES = (32, 48, 80, 120, 160)  # px, chosen in the window
 
 MEDIA_ID_RE = re.compile(r"^([A-Za-z0-9_-]{15})(?: ?\(\d+\))?$")  # also "ID (1)" from repeat saves
 POST_ID_RE = re.compile(r"^(\d{15,20})$")
@@ -476,10 +476,11 @@ class SourceFinder(tk.Toplevel):
         self.rename_var = tk.BooleanVar(value=cfg.get("rename", True))
         self.credit_var = tk.BooleanVar(value=cfg.get("credit", True))
         self.thumbs_var = tk.BooleanVar(value=cfg.get("thumbnails", False))
+        self.thumb_size_var = tk.StringVar(value=str(cfg.get("thumbnail_size", 80)))
         self.show_unmatched_var = tk.BooleanVar(value=cfg.get("show_unmatched", False))
 
         # thumbnails: made by a worker thread, turned into PhotoImages on the UI thread
-        self.thumbs, self.thumb_wanted = {}, set()  # path -> PhotoImage (None if unreadable)
+        self.thumbs, self.thumb_wanted = {}, set()  # path -> PhotoImage (None if unreadable), at thumb_size()
         self.thumb_requests, self.thumb_results = queue.LifoQueue(), queue.Queue()
         threading.Thread(target=self._thumb_worker, daemon=True).start()
 
@@ -517,6 +518,11 @@ class SourceFinder(tk.Toplevel):
         ttk.Separator(opts, orient="vertical").pack(side="left", fill="y", padx=12)
         ttk.Checkbutton(opts, text="Thumbnails", variable=self.thumbs_var,
                         command=self._thumbs_changed).pack(side="left")
+        size_box = ttk.Combobox(opts, textvariable=self.thumb_size_var, state="readonly", width=4,
+                                values=[str(n) for n in THUMB_SIZES])
+        size_box.pack(side="left", padx=(4, 0))
+        size_box.bind("<<ComboboxSelected>>", lambda e: self._thumb_size_changed())
+        ttk.Label(opts, text="px").pack(side="left", padx=(2, 0))
         ttk.Checkbutton(opts, text="Show unmatched files", variable=self.show_unmatched_var,
                         command=self._show_unmatched_changed).pack(side="left", padx=(12, 0))
 
@@ -576,6 +582,7 @@ class SourceFinder(tk.Toplevel):
             save_json(CONFIG_FILE, {"archive": self.archive_var.get(), "root": self.root_var.get(),
                                     "skip": self.skip_var.get(), "rename": self.rename_var.get(),
                                     "credit": self.credit_var.get(), "thumbnails": self.thumbs_var.get(),
+                                    "thumbnail_size": self.thumb_size(),
                                     "show_unmatched": self.show_unmatched_var.get()})
         except OSError:
             pass
@@ -772,14 +779,33 @@ class SourceFinder(tk.Toplevel):
             self.tree.see(next(iter(self.unmatched_rows)))
 
     # ------------------------------------------------------------ thumbnails
+    def thumb_size(self):
+        try:
+            return int(self.thumb_size_var.get())
+        except ValueError:
+            return 80
+
     def _apply_thumb_layout(self):
-        on = self.thumbs_var.get()
+        on, size = self.thumbs_var.get(), self.thumb_size()
         self.style.configure("SourceFinder.Treeview",
-                             rowheight=max(self.base_rowheight, THUMB_SIZE + 4) if on else self.base_rowheight)
-        self.tree.column("#0", width=THUMB_SIZE + 12 if on else 0, minwidth=0, stretch=False)
+                             rowheight=max(self.base_rowheight, size + 4) if on else self.base_rowheight)
+        self.tree.column("#0", width=size + 32 if on else 0, minwidth=0, stretch=False)
 
     def _thumbs_changed(self):
         self._save_config()
+        self._apply_thumb_layout()
+
+    def _thumb_size_changed(self):
+        """Drop thumbnails made at the old size; the rows on screen are redone first."""
+        self._save_config()
+        try:
+            while True:
+                self.thumb_requests.get_nowait()
+        except queue.Empty:
+            pass
+        self.thumbs, self.thumb_wanted = {}, set()
+        for iid in list(self.rows) + list(self.unmatched_rows):
+            self.tree.item(iid, image="")
         self._apply_thumb_layout()
 
     def _path_of(self, iid):
@@ -793,12 +819,12 @@ class SourceFinder(tk.Toplevel):
 
     def _thumb_worker(self):
         while True:
-            path = self.thumb_requests.get()
+            path, size = self.thumb_requests.get()
             try:
-                img = ic.file_thumbnail(path, THUMB_SIZE)
+                img = ic.file_thumbnail(path, size)
             except Exception:
                 img = None
-            self.thumb_results.put((path, img))
+            self.thumb_results.put((path, size, img))
 
     def _visible_iids(self):
         children = self.tree.get_children()
@@ -813,8 +839,9 @@ class SourceFinder(tk.Toplevel):
         done = {}
         try:
             for _ in range(50):
-                path, img = self.thumb_results.get_nowait()
-                done[path] = img
+                path, size, img = self.thumb_results.get_nowait()
+                if size == self.thumb_size():  # else made before the size was changed
+                    done[path] = img
         except queue.Empty:
             pass
         for path, img in done.items():
@@ -829,7 +856,7 @@ class SourceFinder(tk.Toplevel):
             path = self._path_of(iid)
             if path and path not in self.thumbs and path not in self.thumb_wanted:
                 self.thumb_wanted.add(path)
-                self.thumb_requests.put(path)
+                self.thumb_requests.put((path, self.thumb_size()))
 
     # ------------------------------------------------------------ rows
     def _actions(self, row):
