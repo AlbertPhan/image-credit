@@ -1429,17 +1429,33 @@ class App:
 
 
 ICON_FILE = "milky_small_icon_credit.png"
+ICON_FACE_BOX = (60, 20, 760, 720)  # the head, without the @image_credit text
+ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICON_FACE_MAX = 48  # sizes up to this use just the face: the text is unreadable that small
+
+
+def icon_images(sizes=ICON_SIZES):
+    """The app icon at each size: just the face when small, the whole picture (padded to a
+    black square) when large. Bundled with the EXE in sys._MEIPASS."""
+    folder = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    img = Image.open(os.path.join(folder, ICON_FILE)).convert("RGBA")
+    n = max(img.size)
+    full = Image.new("RGBA", (n, n), (0, 0, 0, 255))
+    full.paste(img, ((n - img.width) // 2, (n - img.height) // 2))
+    face = img.crop(ICON_FACE_BOX)
+    return [(face if s <= ICON_FACE_MAX else full).resize((s, s), Image.LANCZOS) for s in sizes]
+
+
+def save_icon(path):
+    """Write the multi-size .ico used for the EXE (called by build_exe.bat)."""
+    images = icon_images()
+    images[-1].save(path, sizes=[im.size for im in images], append_images=images[:-1])
 
 
 def set_window_icon(root):
-    """Use the app icon for the title bar and taskbar (the EXE bundles it in sys._MEIPASS)."""
-    folder = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    """Use the app icon for the title bar and taskbar."""
     try:
-        img = Image.open(os.path.join(folder, ICON_FILE)).convert("RGBA")
-        n = max(img.size)
-        square = Image.new("RGBA", (n, n), (0, 0, 0, 255))
-        square.paste(img, ((n - img.width) // 2, (n - img.height) // 2))
-        root._icons = [ImageTk.PhotoImage(square.resize((s, s), Image.LANCZOS)) for s in (64, 32, 16)]
+        root._icons = [ImageTk.PhotoImage(im) for im in icon_images((64, 32, 16))]
         root.iconphoto(True, *root._icons)
     except Exception:
         pass  # no icon is better than not starting
