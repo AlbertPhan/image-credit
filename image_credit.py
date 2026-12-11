@@ -870,7 +870,8 @@ class App:
         quick_btn = ttk.Button(top, text="Quick save", command=self.quick_save_image)
         quick_btn.pack(side="left")
         self.save_buttons = (save_as_btn, quick_btn)
-        ttk.Button(top, text="Find original posts…", command=self.open_source_finder).pack(side="right")
+        ttk.Button(top, text="Find duplicates…", command=self.open_duplicate_finder).pack(side="right")
+        ttk.Button(top, text="Find original posts…", command=self.open_source_finder).pack(side="right", padx=(0, 6))
         self.info = ttk.Label(top, text="No image loaded")
         self.info.pack(side="left", padx=10)
 
@@ -1454,6 +1455,14 @@ class App:
             win.lift()
             return
         self._source_finder = find_sources.SourceFinder(self.root)
+
+    def open_duplicate_finder(self):
+        import duplicates  # imported here: duplicates imports this module
+        win = getattr(self, "_duplicate_finder", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        self._duplicate_finder = duplicates.DuplicateFinder(self.root)
 
     def on_close(self):
         save_settings(self.current_settings())

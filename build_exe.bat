@@ -23,7 +23,7 @@ if errorlevel 1 goto :fail
 py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name ImageCredit ^
     --workpath "%WORK%\build" --specpath "%WORK%" --distpath "%~dp0dist" ^
     --icon "%WORK%\ImageCredit.ico" --add-data "%~dp0milky_small_icon.png;." ^
-    --collect-binaries imageio_ffmpeg --hidden-import find_sources "%~dp0image_credit.py"
+    --collect-binaries imageio_ffmpeg --hidden-import find_sources --hidden-import duplicates "%~dp0image_credit.py"
 if errorlevel 1 goto :fail
 
 echo.

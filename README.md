@@ -66,6 +66,21 @@ You can also run it on its own: `python find_sources.py`.
 
 The app checks both system-wide and current-user Windows font folders for fonts listed in `CANDIDATE_FONTS` in `image_credit.py`.
 
+### Find duplicates
+
+Art saved more than once, e.g. from a browser before using this app and again through it, can be cleaned up with **Find duplicates…** (top right).
+
+1. Check the fan art folder and **Skip folders** (fandom quick save folders are always skipped), then click **Scan**.
+2. Duplicates are listed in groups with thumbnails:
+   - **Identical files**: byte-for-byte the same.
+   - **Same picture, different size or quality** (with **Also find resized / re-saved copies** ticked): matched by a visual fingerprint, so a small browser save is found next to the full-size download. Pictures with a different shape (e.g. crops) are not matched. Review these before removing.
+3. In each group the highest-resolution copy (then the largest file) is marked **Keep** and the others **Remove**. Click the Action cell to change it; each group always keeps one. Double-click a file to open it.
+4. Click **Recycle marked** to move the marked files to the Recycle Bin, so you can restore them.
+   - If a removed copy was named `<handle>_<post id>_<n>` and the kept one wasn't, the kept file takes that name.
+   - With **Also handle credited copies**, a removed file's `_credit` copy is renamed to match the kept file if it has none, or recycled otherwise.
+
+Fingerprints are cached in `duplicate_hash_cache.json`, so later scans are faster.
+
 ## Build a standalone EXE
 
 Double-click `build_exe.bat` (or run it from a terminal). It installs PyInstaller and builds `dist\ImageCredit.exe`, a single file of about 73 MB that runs without Python and includes ffmpeg for GIF and video support.
