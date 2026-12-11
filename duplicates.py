@@ -71,6 +71,16 @@ def is_named(path):
     return bool(fs.NAMED_RE.match(os.path.splitext(os.path.basename(path))[0]))
 
 
+def post_names(paths):
+    """The distinct (handle, post id, n) names among `paths` that follow the convention."""
+    names = set()
+    for p in paths:
+        m = fs.NAMED_RE.match(os.path.splitext(os.path.basename(p))[0])
+        if m:
+            names.add((m.group(1).lower(), m.group(2), m.group(3)))
+    return names
+
+
 def keep_score(f):
     """Higher is better to keep: most pixels, then the conventional name, then the biggest file."""
     w, h = f.get("dims") or (0, 0)
@@ -335,6 +345,7 @@ class DuplicateFinder(tk.Toplevel):
             self.tree.heading(col, text=label)
             self.tree.column(col, width=width, stretch=stretch)
         self.tree.tag_configure("group", font=tkfont.Font(weight="bold"))
+        self.tree.tag_configure("conflict", font=tkfont.Font(weight="bold"), foreground="#c25e00")
         self.tree.tag_configure("remove", foreground="#b00020")
         self.tree.tag_configure("keep", foreground="#2e7d32")
         self.tree.tag_configure("done", foreground="#999999")
@@ -424,7 +435,11 @@ class DuplicateFinder(tk.Toplevel):
         root = self.root_var.get()
         for g in groups:
             label = "Identical files" if g["kind"] == "exact" else "Same picture, different size or quality"
-            gid = self.tree.insert("", "end", open=True, tags=("group",),
+            # copies named for different posts: one name is wrong, so let the user pick
+            conflict = len(post_names(f["path"] for f in g["files"])) > 1
+            if conflict:
+                label += " — named for different posts, mark the wrong one(s)"
+            gid = self.tree.insert("", "end", open=True, tags=("conflict" if conflict else "group",),
                                    values=("", f"{label} ({len(g['files'])})", "", ""))
             keeper = g["files"][0]["path"]
             for n, f in enumerate(g["files"]):
@@ -434,7 +449,8 @@ class DuplicateFinder(tk.Toplevel):
                     rel = f["path"]
                 dims = f"{f['dims'][0]}×{f['dims'][1]}" if f["dims"] else ""
                 iid = self.tree.insert(gid, "end", values=("", rel, dims, _size_text(f["size"])))
-                self.files[iid] = {"path": f["path"], "keeper": keeper, "remove": n > 0, "group": gid}
+                self.files[iid] = {"path": f["path"], "keeper": keeper, "remove": n > 0 and not conflict,
+                                   "group": gid}
                 self._style(iid)
         extra = sum(1 for f in self.files.values() if f["remove"])
         stopped = " (stopped early)" if self.stop.is_set() else ""
