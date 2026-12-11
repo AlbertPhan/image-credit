@@ -20,6 +20,8 @@ GIFs and videos work too. Twitter stores GIFs as short videos, so the app conver
 
 You can also open animated GIF, WebP or PNG files, and videos (`.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`), directly. The preview shows the first frame. Saving as `.gif`, `.webp` or `.png` adds the credit bar to every frame and keeps the timing; saving as `.jpg` keeps only the first frame. Saving as `.mp4` works for GIFs and videos, and keeps a video's sound.
 
+When you open a file yourself (**Open image…**, or a path on the command line), the app works out its original post from the file name, sets the artist name to `X: @handle` and puts the post link in the URL box; **Open post** opens it in your browser. This works for credited copies (`…_credit`) too. It recognises `<handle>_<post id>_<n>` names, a bare post ID (looked up online), and Twitter media IDs such as `HPSZtltbkAA2Qeu.jpg`. A media ID can't be searched on Twitter, so those are found only among posts **Find original posts** has already looked up.
+
 Two checkboxes control the MP4 options. Both are remembered in `settings.json`:
 
 - **Keep GIFs/videos as MP4** (next to **Download to**): save fetched GIFs and videos as the original MP4 instead of converting them to GIF. No size or length limits apply.

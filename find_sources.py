@@ -340,6 +340,67 @@ def reload_rows(saved_rows, fandoms):
     return rows
 
 
+# ---------------------------------------------------------------- one file -> its post
+CREDIT_SUFFIX_RE = re.compile(r"_credit$", re.IGNORECASE)
+COPY_SUFFIX_RE = re.compile(r" ?\(\d+\)$")  # "name (1)" from saving the same file twice
+_media_index = {"key": None, "map": {}}
+
+
+def _media_id_map():
+    """{media id: (handle, post id, index)} from the post lookup cache and the last scan.
+    Rebuilt only when either file changes."""
+    key = tuple(os.path.getmtime(f) if os.path.exists(f) else 0 for f in (CACHE_FILE, LAST_SCAN_FILE))
+    if _media_index["key"] != key:
+        found = {}
+        for tid, info in load_json(CACHE_FILE, {}).items():
+            for mid, i in info.get("m", []) if not info.get("gone") else []:
+                found.setdefault(mid, (info["h"], tid, i))
+        for r in (load_json(LAST_SCAN_FILE, {}) or {}).get("rows", []):
+            m = MEDIA_ID_RE.match(os.path.splitext(os.path.basename(r["path"]))[0])
+            if m:
+                found.setdefault(m.group(1), (r["handle"], r["tweet_id"], r["index"]))
+        _media_index.update(key=key, map=found)
+    return _media_index["map"]
+
+
+def find_post_for_file(path):
+    """Work out a file's original post from its name. Returns (post, message):
+
+    post is {"handle", "tweet_id", "index", "url"} or None; message says how it was found or why
+    not, or is None when the name doesn't look like any Twitter name. Handles
+    '<handle>_<post id>_<n>', a bare post ID and a Twitter media ID, each optionally followed by
+    '_credit' (a credited copy). A bare post ID may be looked up online."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    stem = COPY_SUFFIX_RE.sub("", CREDIT_SUFFIX_RE.sub("", stem))
+
+    def post(handle, tid, index, how):
+        url = post_url(handle, tid) + (f"/photo/{index + 1}" if index else "")
+        return {"handle": handle, "tweet_id": tid, "index": index, "url": url}, how
+
+    m = NAMED_RE.match(stem)
+    if m:
+        return post(m.group(1), m.group(2), int(m.group(3)) - 1, "from the file name")
+    m = POST_ID_RE.match(stem)
+    if m:
+        info = load_json(CACHE_FILE, {}).get(stem)
+        if not info:
+            try:
+                info = lookup_post(stem)
+            except Exception as e:
+                return None, f"could not look up post {stem}: {e}"
+        if info.get("gone"):
+            return None, f"post {stem} was deleted or is private"
+        return post(info["h"], stem, 0, "from the post ID in the file name")
+    m = MEDIA_ID_RE.match(stem)
+    if m:
+        hit = _media_id_map().get(m.group(1))
+        if hit:
+            return post(*hit, "from the media ID, via Find original posts")
+        return None, ("no post found for this media ID yet; Find original posts can search your "
+                      "Twitter archive for it")
+    return None, None
+
+
 # ---------------------------------------------------------------- scanning
 class Scan:
     """Runs in a background thread; reports through a queue of (event, data)."""

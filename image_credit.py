@@ -19,6 +19,7 @@ import tempfile
 import threading
 import tkinter as tk
 import urllib.request
+import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence, ImageTk
@@ -841,6 +842,7 @@ class App:
         self._batch_photos = []
         self._preview_job = None
         self._photo = None
+        self.post_url = None  # original post of a manually opened file, if its name gave it away
 
         root.title("Image Credit")
         root.geometry("900x700")
@@ -887,6 +889,9 @@ class App:
         self.fetch_btn = ttk.Button(url_row, text="Download", command=self.fetch_tweet)
         self.fetch_btn.pack(side="left")
         self.fetch_buttons = (paste_btn, paste_save_btn, self.fetch_btn)
+        self.open_post_btn = ttk.Button(url_row, text="Open post", state="disabled",
+                                        command=lambda: self.post_url and webbrowser.open(self.post_url))
+        self.open_post_btn.pack(side="left", padx=(6, 0))
 
         fandom_row = ttk.Frame(root, padding=(6, 0, 6, 6))
         fandom_row.pack(fill="x")
@@ -961,8 +966,8 @@ class App:
             if parse_tweet_url(initial_path):
                 self.url_var.set(initial_path)
                 self.fetch_tweet()
-            else:
-                self.load(initial_path)
+            elif self.load(initial_path):
+                self.find_post(initial_path)
 
     def current_settings(self):
         return {"name": self.name_var.get(), "bar_pct": self.bar_var.get(),
@@ -1098,8 +1103,32 @@ class App:
             filetypes=[("Images and videos", " ".join("*" + e for e in IMAGE_EXTS + VIDEO_EXTS)),
                        ("Images", " ".join("*" + e for e in IMAGE_EXTS)),
                        ("Videos", " ".join("*" + e for e in VIDEO_EXTS)), ("All files", "*.*")])
-        if path:
-            self.load(path)
+        if path and self.load(path):
+            self.find_post(path)
+
+    def find_post(self, path):
+        """Find a manually opened file's original post from its name (also for '<name>_credit'
+        copies). If found, fill in the artist name and post link."""
+        import find_sources  # imported here: find_sources imports this module
+        self.post_url = None
+        self.open_post_btn.config(state="disabled")
+
+        def done(result):
+            if path != self.image_path:
+                return  # another file was opened meanwhile
+            post, message = (None, f"could not find the post: {result}") if isinstance(result, Exception) \
+                else result
+            if post:
+                self.post_url = post["url"]
+                self.open_post_btn.config(state="normal")
+                self.url_var.set(post["url"])
+                self.name_var.set(f"X: @{post['handle']}")
+                note = f"  · post by @{post['handle']} ({message})"
+            else:
+                note = f"  · {message}" if message else ""
+            self.info.config(text=self.info.cget("text") + note)
+
+        self._background(lambda progress: find_sources.find_post_for_file(path), done)
 
     def load(self, path):
         try:
@@ -1175,6 +1204,8 @@ class App:
             return  # a download is already running
         self._set_busy(True, self.fetch_buttons)
         self.info.config(text="Looking up post…")
+        self.post_url = url if url.lower().startswith("http") else "https://" + url
+        self.open_post_btn.config(state="normal")
         tweet_id, index = parsed
         self._background(lambda progress: fetch_tweet_info(tweet_id),
                          lambda result: self._info_done(result, tweet_id, index, quick_save))
