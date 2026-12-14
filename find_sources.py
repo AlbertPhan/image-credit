@@ -385,7 +385,7 @@ def find_post_for_file(path):
         info = load_json(CACHE_FILE, {}).get(stem)
         if not info:
             try:
-                info = lookup_post(stem)
+                info = ic.retrying(lambda: lookup_post(stem), "Looking up post")
             except Exception as e:
                 return None, f"could not look up post {stem}: {e}"
         if info.get("gone"):

@@ -17,7 +17,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
+import urllib.error
 import urllib.request
 import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -174,10 +176,101 @@ def parse_tweet_url(text):
     return m.group(2), (int(m.group(3)) - 1 if m.group(3) else None)
 
 
+# ---------------------------------------------------------------- network: watchdog and retries
+NET_TIMEOUT = 10   # seconds a connection or read may wait for the server
+STALL_LIMIT = 15   # seconds without progress before a try is given up (also covers DNS hangs)
+RETRY_WAIT = 10    # seconds between tries
+RETRY_TRIES = 3
+
+
+class Cancelled(Exception):
+    """The user cancelled, or a stalled try was given up on."""
+
+
+class NetworkTrouble(RuntimeError):
+    """A network failure that may pass if tried again."""
+
+
+_net = threading.local()  # per thread: progress(text), cancel (Event), beat()
+
+
+def heartbeat():
+    """Network code calls this as it makes progress. Raises Cancelled in a try that was given up."""
+    beat = getattr(_net, "beat", None)
+    if beat:
+        beat()
+
+
+def is_retryable(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code == 429 or e.code >= 500
+    return isinstance(e, (NetworkTrouble, TimeoutError, ConnectionError, urllib.error.URLError))
+
+
+def _watched(fn, cancel):
+    """Run fn() in its own thread; give up if it makes no progress for STALL_LIMIT seconds
+    (TimeoutError) or the user cancels (Cancelled). A thread given up on can't be stopped, so it
+    is left to finish in the background and its result is ignored."""
+    box, last, given_up = [], [time.monotonic()], threading.Event()
+
+    def beat():
+        if given_up.is_set():
+            raise Cancelled()
+        last[0] = time.monotonic()
+
+    def run():
+        _net.beat = beat
+        try:
+            box.append((True, fn()))
+        except BaseException as e:
+            box.append((False, e))
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    while True:
+        t.join(0.2)
+        if box:
+            ok, value = box[0]
+            if ok:
+                return value
+            raise value
+        if cancel.is_set():
+            given_up.set()
+            raise Cancelled()
+        if time.monotonic() - last[0] > STALL_LIMIT:
+            given_up.set()
+            raise TimeoutError(f"no response for {STALL_LIMIT} seconds")
+
+
+def retrying(fn, what):
+    """Run fn() with the stall watchdog, retrying network failures RETRY_TRIES times,
+    RETRY_WAIT seconds apart. Progress and cancelling come from the job thread (App._background)."""
+    progress = getattr(_net, "progress", None) or (lambda text: None)
+    cancel = getattr(_net, "cancel", None) or threading.Event()
+    for attempt in range(1, RETRY_TRIES + 1):
+        if attempt > 1:
+            progress(f"{what} (try {attempt} of {RETRY_TRIES})…")
+        try:
+            return _watched(fn, cancel)
+        except Cancelled:
+            raise
+        except Exception as e:
+            if not is_retryable(e) or attempt == RETRY_TRIES:
+                raise
+            reason = "timed out" if isinstance(e, TimeoutError) else "failed"
+            for left in range(RETRY_WAIT, 0, -1):
+                progress(f"{what} {reason}, retrying in {left} s (try {attempt + 1} of {RETRY_TRIES})…")
+                if cancel.wait(1):
+                    raise Cancelled()
+
+
 def _get_json(url):
+    heartbeat()
     req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+    with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as r:
+        data = json.load(r)
+    heartbeat()
+    return data
 
 
 def _fx_video_item(m):
@@ -208,8 +301,9 @@ def fetch_tweet_info(tweet_id):
     Each item is a dict: kind ("photo", "gif", "gif_file" or "video"), url (what to download),
     thumb (small preview image URL or None) and duration (seconds, videos only, or None).
     Twitter serves GIFs as silent MP4 videos.
+    Raises NetworkTrouble if a network failure (worth retrying) was among the reasons it failed.
     """
-    errors = []
+    errors, failures = [], []
     try:
         t = _get_json(f"https://api.fxtwitter.com/status/{tweet_id}")["tweet"]
         items = []
@@ -227,6 +321,7 @@ def fetch_tweet_info(tweet_id):
         return t["author"]["screen_name"], items
     except Exception as e:
         errors.append(f"fxtwitter: {e}")
+        failures.append(e)
     try:
         t = _get_json(f"https://api.vxtwitter.com/Twitter/status/{tweet_id}")
         kinds = {"image": "photo", "gif": "gif", "video": "video"}
@@ -245,7 +340,11 @@ def fetch_tweet_info(tweet_id):
         return t["user_screen_name"], items
     except Exception as e:
         errors.append(f"vxtwitter: {e}")
-    raise RuntimeError("Could not fetch tweet.\n" + "\n".join(errors))
+        failures.append(e)
+    message = "Could not fetch tweet.\n" + "\n".join(errors)
+    if any(is_retryable(e) for e in failures):
+        raise NetworkTrouble(message)
+    raise RuntimeError(message)
 
 
 def describe_item(item):
@@ -259,7 +358,7 @@ def describe_item(item):
 def fetch_thumbnail(url, size=160):
     """Download a preview image and shrink it to fit a size x size box."""
     req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as r:
         img = Image.open(io.BytesIO(r.read()))
         img.load()
     img = img.convert("RGB")
@@ -376,10 +475,29 @@ def mp4_to_gif(src, dest, limit=False):
                "convert to GIF", out=dest)
 
 
+def _download_once(url, path):
+    """One try: download into a temp file, then copy it into place, so a try that stalls or is
+    cancelled never leaves a half-written file behind."""
+    heartbeat()
+    tmp = temp_file(os.path.splitext(path)[1], "image_credit_dl_")
+    try:
+        req = urllib.request.Request(url, headers=HTTP_HEADERS)
+        with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as r, open(tmp, "wb") as f:
+            while True:
+                heartbeat()
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+        heartbeat()
+        shutil.copyfile(tmp, path)
+    finally:
+        remove_quietly(tmp)
+
+
 def _download(url, path):
-    req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
-        shutil.copyfileobj(r, f)
+    """Download url to path, retrying if it stalls or the network fails."""
+    retrying(lambda: _download_once(url, path), "Download")
 
 
 def media_ext(item, keep_video=False):
@@ -890,6 +1008,9 @@ class App:
         self.fetch_btn = ttk.Button(url_row, text="Download", command=self.fetch_tweet)
         self.fetch_btn.pack(side="left")
         self.fetch_buttons = (paste_btn, paste_save_btn, self.fetch_btn)
+        # shown while looking up or downloading a post
+        self.cancel_btn = ttk.Button(url_row, text="Cancel", command=self.cancel_fetch)
+        self.fetch_cancel = threading.Event()
         self.open_post_btn = ttk.Button(url_row, text="Open post", state="disabled",
                                         command=lambda: self.post_url and webbrowser.open(self.post_url))
         self.open_post_btn.pack(side="left", padx=(6, 0))
@@ -1129,7 +1250,11 @@ class App:
                 note = f"  · {message}" if message else ""
             self.info.config(text=self.info.cget("text") + note)
 
-        self._background(lambda progress: find_sources.find_post_for_file(path), done)
+        def job(progress):
+            _net.progress = lambda text: None  # keep the opened file's details on the status line
+            return find_sources.find_post_for_file(path)
+
+        self._background(job, done)
 
     def load(self, path):
         try:
@@ -1168,14 +1293,32 @@ class App:
         for b in buttons or (self.save_buttons + self.fetch_buttons):
             b.config(state="disabled" if busy else "normal")
 
-    def _background(self, job, on_done):
+    def _set_fetching(self, fetching):
+        """Disable the download buttons and show Cancel while a post is looked up or downloaded."""
+        self._set_busy(fetching, self.fetch_buttons)
+        if fetching:
+            self.fetch_cancel = threading.Event()
+            self.cancel_btn.config(state="normal")
+            self.cancel_btn.pack(side="left", padx=(6, 0), before=self.open_post_btn)
+        else:
+            self.cancel_btn.pack_forget()
+
+    def cancel_fetch(self):
+        self.fetch_cancel.set()
+        self.cancel_btn.config(state="disabled")
+        self.info.config(text="Cancelling…")
+
+    def _background(self, job, on_done, cancel=None):
         """Run job(progress) off the UI thread, then on_done(result_or_exception) on it.
 
         job may call progress(text) to update the status line. Tk isn't thread-safe, so the
-        worker only stores values and the UI thread polls for them."""
+        worker only stores values and the UI thread polls for them. Network calls made through
+        retrying() report their retries with progress and stop when `cancel` (an Event) is set."""
         box, status = [], [None]
 
         def work():
+            _net.progress = lambda text: status.__setitem__(0, text)
+            _net.cancel = cancel or threading.Event()
             try:
                 box.append(job(lambda text: status.__setitem__(0, text)))
             except Exception as e:
@@ -1203,23 +1346,28 @@ class App:
             return
         if str(self.fetch_btn["state"]) == "disabled":
             return  # a download is already running
-        self._set_busy(True, self.fetch_buttons)
+        self._set_fetching(True)
         self.info.config(text="Looking up post…")
         self.post_url = url if url.lower().startswith("http") else "https://" + url
         self.open_post_btn.config(state="normal")
         tweet_id, index = parsed
-        self._background(lambda progress: fetch_tweet_info(tweet_id),
-                         lambda result: self._info_done(result, tweet_id, index, quick_save))
+        self._background(lambda progress: retrying(lambda: fetch_tweet_info(tweet_id), "Looking up post"),
+                         lambda result: self._info_done(result, tweet_id, index, quick_save),
+                         cancel=self.fetch_cancel)
 
     def _info_done(self, result, tweet_id, index, quick_save):
+        if isinstance(result, Cancelled):
+            self._set_fetching(False)
+            self.info.config(text="Download cancelled")
+            return
         if isinstance(result, Exception):
-            self._set_busy(False, self.fetch_buttons)
+            self._set_fetching(False)
             self.info.config(text="Download failed")
             show_error("Could not download", result)
             return
         handle, items = result
         if not items:
-            self._set_busy(False, self.fetch_buttons)
+            self._set_fetching(False)
             self.info.config(text="Nothing to download")
             show_error("Could not download", f"Post by @{handle} has no photos, GIFs or videos.")
             return
@@ -1229,9 +1377,10 @@ class App:
             chosen = [0]
         else:
             self.info.config(text=f"Choose what to download from @{handle}'s post…")
+            self.cancel_btn.pack_forget()  # the picker has its own Cancel
 
             def cancelled():
-                self._set_busy(False, self.fetch_buttons)
+                self._set_fetching(False)
                 self.info.config(text="Download cancelled")
 
             download_dir, keep_video = self.download_dir_var.get(), self.download_as_video_var.get()
@@ -1248,7 +1397,7 @@ class App:
         download_dir = self.download_dir_var.get()
         keep_video = self.download_as_video_var.get()
         credit_dir = self.quick_save_dir or download_dir
-        self._set_busy(True, self.fetch_buttons)
+        self._set_fetching(True)
 
         def job(progress):
             results = []
@@ -1260,16 +1409,25 @@ class App:
                                                   credit_dir)
                     thumb = file_thumbnail(path) if len(indices) > 1 else None
                     results.append((i, path, thumb, status))
+                except Cancelled as e:
+                    results.append((i, e, None, None))
+                    break  # skip the remaining items too
                 except Exception as e:
                     results.append((i, e, None, None))
             return results
 
-        self._background(job, lambda results: self._downloads_done(handle, results, quick_save))
+        self._background(job, lambda results: self._downloads_done(handle, results, quick_save),
+                         cancel=self.fetch_cancel)
 
     def _downloads_done(self, handle, results, quick_save):
-        self._set_busy(False, self.fetch_buttons)
+        self._set_fetching(False)
         if isinstance(results, Exception):  # unexpected failure outside the per-item handling
             results = [(0, results, None, None)]
+        cancelled = any(isinstance(err, Cancelled) for _, err, _, _ in results)
+        results = [r for r in results if not isinstance(r[1], Cancelled)]
+        if cancelled and not results:
+            self.info.config(text="Download cancelled")
+            return
         ok, seen = [], set()
         for _, path, thumb, _ in results:
             # two items can resolve to the same file (identical pictures); show it once
@@ -1295,6 +1453,8 @@ class App:
                     self.quick_save_all()
                 else:
                     self.quick_save_image()
+        if cancelled:
+            self.info.config(text=self.info.cget("text") + "  (cancelled the rest)")
         if failed:
             details = "\n".join(f"Item {i + 1}: {err}" for i, err in failed)
             if not ok:
