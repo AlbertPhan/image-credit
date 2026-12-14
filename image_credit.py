@@ -1351,8 +1351,25 @@ class App:
         self.post_url = url if url.lower().startswith("http") else "https://" + url
         self.open_post_btn.config(state="normal")
         tweet_id, index = parsed
-        self._background(lambda progress: retrying(lambda: fetch_tweet_info(tweet_id), "Looking up post"),
-                         lambda result: self._info_done(result, tweet_id, index, quick_save),
+        download_dir, keep_video = self.download_dir_var.get(), self.download_as_video_var.get()
+
+        def job(progress):
+            handle, items = retrying(lambda: fetch_tweet_info(tweet_id), "Looking up post")
+            already = None
+            if len(items) > 1 and not (index is not None and 0 <= index < len(items)):
+                # the picker marks items already in the download folder; listing a synced folder
+                # can hang (e.g. a stuck cloud client), so give up on that after STALL_LIMIT seconds
+                progress("Checking the download folder…")
+                try:
+                    already = _watched(lambda: {
+                        i for i, item in enumerate(items)
+                        if find_downloaded(download_dir, tweet_id, i, media_ext(item, keep_video),
+                                           media_id(item))}, _net.cancel)
+                except TimeoutError:
+                    already = None
+            return handle, items, already
+
+        self._background(job, lambda result: self._info_done(result, tweet_id, index, quick_save),
                          cancel=self.fetch_cancel)
 
     def _info_done(self, result, tweet_id, index, quick_save):
@@ -1365,7 +1382,7 @@ class App:
             self.info.config(text="Download failed")
             show_error("Could not download", result)
             return
-        handle, items = result
+        handle, items, already = result
         if not items:
             self._set_fetching(False)
             self.info.config(text="Nothing to download")
@@ -1376,20 +1393,18 @@ class App:
         elif len(items) == 1:
             chosen = [0]
         else:
-            self.info.config(text=f"Choose what to download from @{handle}'s post…")
+            self.info.config(text=f"Choose what to download from @{handle}'s post…"
+                             + ("  (couldn't check the download folder for earlier downloads)"
+                                if already is None else ""))
             self.cancel_btn.pack_forget()  # the picker has its own Cancel
 
             def cancelled():
                 self._set_fetching(False)
                 self.info.config(text="Download cancelled")
 
-            download_dir, keep_video = self.download_dir_var.get(), self.download_as_video_var.get()
-            already = {i for i, item in enumerate(items)
-                       if find_downloaded(download_dir, tweet_id, i, media_ext(item, keep_video),
-                                          media_id(item))}
             MediaPicker(self.root, handle, items, quick_save,
                         lambda sel, qs: self._download_items(handle, tweet_id, items, sel, qs), cancelled,
-                        already)
+                        already or set())
             return
         self._download_items(handle, tweet_id, items, chosen, quick_save)
 
